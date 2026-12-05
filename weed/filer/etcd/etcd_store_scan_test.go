@@ -3,8 +3,10 @@ package etcd
 import (
 	"context"
 	"errors"
+	"fmt"
 	"os"
 	"sort"
+	"strings"
 	"testing"
 
 	"go.etcd.io/etcd/api/v3/etcdserverpb"
@@ -29,6 +31,7 @@ type fakeMVCC struct {
 	compacted int64
 	keys      map[string][]fakeVersion
 	gets      int
+	visits    int
 	beforeGet func(gets int)
 }
 
@@ -78,9 +81,17 @@ func (m *fakeMVCC) Get(ctx context.Context, key string, opts ...clientv3.OpOptio
 		if value == nil {
 			continue
 		}
+		// etcd visits every live key of a ranged read to count it, limit or not.
+		resp.Count++
+		if end != "" {
+			m.visits++
+		}
+		if op.IsCountOnly() {
+			continue
+		}
 		if limit := op.Limit(); limit > 0 && int64(len(resp.Kvs)) == limit {
 			resp.More = true
-			break
+			continue
 		}
 		resp.Kvs = append(resp.Kvs, &mvccpb.KeyValue{Key: []byte(k), Value: value})
 	}
@@ -124,6 +135,58 @@ func withScanPageSize(t *testing.T, n int64) {
 	prev := scanPageSize
 	scanPageSize = n
 	t.Cleanup(func() { scanPageSize = prev })
+}
+
+func withScanSplitCount(t *testing.T, n int64) {
+	prev := scanSplitCount
+	scanSplitCount = n
+	t.Cleanup(func() { scanSplitCount = prev })
+}
+
+// scanTreeVisits scans a directory of files plus one long-named subdirectory
+// of half as many, checks every entry is seen once, and returns how many keys
+// the scan's reads counted.
+func scanTreeVisits(t *testing.T, files int) int {
+	t.Helper()
+	m := newFakeMVCC()
+	sub := "/d/" + strings.Repeat("s", 200)
+	want := []util.FullPath{"/d", util.FullPath(sub)}
+	for i := 0; i < files; i++ {
+		want = append(want, util.FullPath(fmt.Sprintf("/d/f%06d", i)))
+	}
+	for i := 0; i < files/2; i++ {
+		want = append(want, util.FullPath(fmt.Sprintf("%s/g%06d", sub, i)))
+	}
+	for _, p := range want {
+		m.putEntry(t, p, p == "/d" || p == util.FullPath(sub))
+	}
+	m.put(testKeyPrefix+sub+"/\xff", []byte("not an entry"))
+
+	seen := scanPaths(t, m, "/d")
+	for _, p := range want {
+		if seen[p] != 1 {
+			t.Fatalf("%s seen %d times, want once", p, seen[p])
+		}
+	}
+	if len(seen) != len(want) {
+		t.Fatalf("seen %d entries, want %d", len(seen), len(want))
+	}
+	return m.visits
+}
+
+// etcd counts every key of a ranged read under its index lock whatever the
+// limit, so pages that each run to the end of the prefix cost the square of
+// the tree and hold up every other filer request while the scan runs.
+func TestScanEntriesReadsCostLinearInTheTree(t *testing.T) {
+	withScanPageSize(t, 10)
+	withScanSplitCount(t, 100)
+	small, large := scanTreeVisits(t, 1000), scanTreeVisits(t, 8000)
+	// Eight times the keys: quadratic paging counts 64 times as many; one more
+	// diverging level per tenfold growth keeps it near eight.
+	if large > 12*small {
+		t.Fatalf("an 8x tree counted %d keys against %d, %.1fx; want linear in the tree", large, small, float64(large)/float64(small))
+	}
+	t.Logf("counted %d keys for 1500 entries, %d for 12000", small, large)
 }
 
 func TestScanEntriesSeesFileMovedDuringScan(t *testing.T) {

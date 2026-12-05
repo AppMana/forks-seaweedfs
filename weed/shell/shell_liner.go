@@ -35,6 +35,12 @@ func RunShell(options ShellOptions) error {
 
 	interactive := liner.TerminalSupported() && term.IsTerminal(int(os.Stdin.Fd())) && term.IsTerminal(int(os.Stdout.Fd()))
 
+	// A piped session ended by a signal did not run its remaining commands;
+	// exit as killed by it rather than with the success of a finished session.
+	if !interactive {
+		grace.ExitWithSignalStatus()
+	}
+
 	var line *liner.State
 	if interactive {
 		line = liner.NewLiner()

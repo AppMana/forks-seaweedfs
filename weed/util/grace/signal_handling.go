@@ -3,11 +3,13 @@
 package grace
 
 import (
+	"fmt"
 	"os"
 	"os/signal"
 	"reflect"
 	"runtime"
 	"sync"
+	"sync/atomic"
 	"syscall"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -18,6 +20,7 @@ var interruptHooks = make([]func(), 0)
 var interruptHookLock sync.RWMutex
 var reloadHooks = make([]func(), 0)
 var reloadHookLock sync.RWMutex
+var exitWithSignalStatus atomic.Bool
 
 func GetFunctionName(i interface{}) string {
 	return runtime.FuncForPC(reflect.ValueOf(i).Pointer()).Name()
@@ -52,6 +55,13 @@ func init() {
 					hook()
 				}
 				interruptHookLock.RUnlock()
+				if exitWithSignalStatus.Load() {
+					fmt.Fprintf(os.Stderr, "terminated by %v\n", s)
+					if sig, ok := s.(syscall.Signal); ok {
+						os.Exit(128 + int(sig))
+					}
+					os.Exit(1)
+				}
 				os.Exit(0)
 			}
 		}
@@ -73,4 +83,10 @@ func OnInterrupt(fn func()) {
 	// deal with control+c,etc
 	// controlling terminal close, daemon not exit
 	interruptHooks = append(interruptHooks, fn)
+}
+
+// ExitWithSignalStatus makes a terminating signal end the process with
+// 128+signal, as a shell reports a process killed by it, instead of 0.
+func ExitWithSignalStatus() {
+	exitWithSignalStatus.Store(true)
 }

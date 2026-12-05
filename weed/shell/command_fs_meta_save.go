@@ -159,10 +159,17 @@ func (c *commandFsMetaSave) Do(args []string, commandEnv *CommandEnv, writer io.
 // saveFn: from one snapshot of the filer store when the filer can provide it
 // (so a file renamed during the traversal is not missed), by walking otherwise.
 func doTraverseAndSaving(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+	_, err := doTraverseAndSavingFromSnapshot(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn)
+	return err
+}
+
+// doTraverseAndSavingFromSnapshot is doTraverseAndSaving that also reports
+// whether the entries came from one store snapshot.
+func doTraverseAndSavingFromSnapshot(filerClient filer_pb.FilerClient, writer io.Writer, path string, verbose bool, skipSystemLog bool, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) (snapshot bool, err error) {
 	if used, err := doTraverseSnapshotAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn); used || err != nil {
-		return err
+		return used, err
 	}
-	return doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn)
+	return false, doTraverseBfsAndSaving(filerClient, writer, path, verbose, skipSystemLog, genFn, saveFn)
 }
 
 // doTraverseSnapshotAndSaving asks the filer to traverse path itself and

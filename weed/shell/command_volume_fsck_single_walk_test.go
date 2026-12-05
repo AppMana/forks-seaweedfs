@@ -42,7 +42,7 @@ func singleWalkFsck(t *testing.T, refs []fakeFilerRef, out *bytes.Buffer) (c *co
 		verifyNeedle:             &verify,
 		findMissingChunksInFiler: &findMissing,
 		collection:               &collection,
-		walkFiler: func(path string, genFn func(context.Context, *filer_pb.FullEntry, chan interface{}) error, saveFn func(chan interface{}) error) error {
+		walkFiler: func(path string, genFn func(context.Context, *filer_pb.FullEntry, chan interface{}) error, saveFn func(chan interface{}) error) (bool, error) {
 			*walks++
 			ch := make(chan interface{}, len(refs))
 			saved := make(chan error, 1)
@@ -59,7 +59,7 @@ func singleWalkFsck(t *testing.T, refs []fakeFilerRef, out *bytes.Buffer) (c *co
 				}
 			}
 			close(ch)
-			return <-saved
+			return true, <-saved
 		},
 		readNeedleMeta: func(pb.ServerAddress, uint32, needle_map.NeedleValue) (uint64, error) {
 			return 1, nil
@@ -170,5 +170,38 @@ func TestFsckPurgesNothingAboveTheOrphanLimit(t *testing.T) {
 	}
 	if len(*deletes) == 0 {
 		t.Fatalf("orphans at the limit must be purged\n%s", out.String())
+	}
+}
+
+// A filer that cannot serve a store snapshot is walked directory by
+// directory, and a file renamed during that walk is seen under neither
+// name, so its chunks look like orphans. Such a walk may report orphans
+// but never purge them.
+func TestFsckPurgesNothingAfterAWalkThatWasNotASnapshot(t *testing.T) {
+	var out bytes.Buffer
+	c, walks, _, deletes := singleWalkFsck(t, []fakeFilerRef{{"/buckets/b/one", 1, 0}}, &out)
+	snapshotWalk := c.walkFiler
+	c.walkFiler = func(path string, genFn func(context.Context, *filer_pb.FullEntry, chan interface{}) error, saveFn func(chan interface{}) error) (bool, error) {
+		_, err := snapshotWalk(path, genFn, saveFn)
+		return false, err
+	}
+	writeReplicaIdx(t, c.tempFolder, "dnA", 7, 1, 9)
+	writeReplicaIdx(t, c.tempFolder, "dnB", 7, 1, 9)
+
+	err := c.checkVolumes(singleWalkVolumes(), fsckChecks{applyPurging: true, maxOrphanPercent: 100})
+	if err == nil || !strings.Contains(err.Error(), "filer walk was not a consistent store snapshot; no purge was authorized") {
+		t.Fatalf("err %v, want the purge refused\n%s", err, out.String())
+	}
+	if *walks != 1 || len(*deletes) != 0 {
+		t.Fatalf("walks %d, deletes %v; want one walk and no deletes\n%s", *walks, *deletes, out.String())
+	}
+	if !strings.Contains(out.String(), "Total\t\tentries:4\torphan:2") {
+		t.Fatalf("the report must still be printed:\n%s", out.String())
+	}
+
+	// reporting alone needs no snapshot
+	out.Reset()
+	if err := c.checkVolumes(singleWalkVolumes(), fsckChecks{maxOrphanPercent: 100}); err != nil {
+		t.Fatalf("report-only run: %v\n%s", err, out.String())
 	}
 }

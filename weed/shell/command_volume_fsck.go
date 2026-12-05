@@ -68,6 +68,12 @@ type commandVolumeFsck struct {
 	verifyNeedle              *bool
 	filerSigningKey           string
 	unresolvedManifestEntries atomic.Int64
+	// walkFromSnapshot: the last filer walk read one consistent store
+	// snapshot rather than walking directory by directory.
+	walkFromSnapshot bool
+	// purgeRefusedNoSnapshot: this run asked to purge after a walk that was
+	// not a snapshot, and purged nothing.
+	purgeRefusedNoSnapshot bool
 	// tombstonedReferenced counts filer-referenced needles live on one replica
 	// and tombstoned on another; a deletion sync would remove the live copy.
 	tombstonedReferenced int
@@ -84,7 +90,7 @@ type commandVolumeFsck struct {
 	// Repair transport for -repairMissingFromReplicas; tests replace it.
 	readNeedleBlob          func(server pb.ServerAddress, volumeId uint32, n needle_map.NeedleValue) ([]byte, error)
 	writeNeedleBlobIfAbsent func(server pb.ServerAddress, volumeId uint32, n needle_map.NeedleValue, blob []byte) error
-	walkFiler               func(path string, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error
+	walkFiler               func(path string, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) (snapshot bool, err error)
 	purgedDirsLock          sync.Mutex
 	purgedDirs              map[util.FullPath]struct{}
 	// compaction revision of each copied index, by dataNodeId and volume
@@ -411,6 +417,14 @@ func (c *commandVolumeFsck) checkVolumes(dataNodeVolumeIdToVInfo map[string]map[
 				unresolved)
 			applyPurgingEffective = false
 		}
+		// A directory-by-directory walk sees a file renamed during it under
+		// neither name, so its live chunks look like orphans. Only a walk
+		// read from one store snapshot may authorize a purge.
+		c.purgeRefusedNoSnapshot = checks.applyPurging && !c.walkFromSnapshot
+		if c.purgeRefusedNoSnapshot && applyPurgingEffective {
+			fmt.Fprintf(c.writer, "WARNING: the filer was walked directory by directory, not read from one consistent store snapshot; refusing to apply -reallyDeleteFromVolume: a file renamed during the walk would be taken for an orphan.\n")
+			applyPurgingEffective = false
+		}
 		// volume file ids subtract filer file ids
 		extraErr := c.findExtraChunksInVolumeServers(dataNodeVolumeIdToVInfo, applyPurgingEffective, uint64(checks.modifyFromAtNs), uint64(checks.cutoffFromAtNs), checks.maxOrphanPercent)
 		if err := c.runError(extraErr); err != nil {
@@ -431,6 +445,9 @@ func (c *commandVolumeFsck) runError(extraErr error) error {
 	}
 	if unresolved := c.unresolvedManifestEntries.Load(); unresolved > 0 {
 		errs = append(errs, fmt.Sprintf("incomplete fsck: %d entries have unresolved chunk manifests; no purge was authorized", unresolved))
+	}
+	if c.purgeRefusedNoSnapshot {
+		errs = append(errs, "filer walk was not a consistent store snapshot; no purge was authorized")
 	}
 	if extraErr != nil {
 		errs = append(errs, fmt.Sprintf("findExtraChunksInVolumeServers: %v", extraErr))
@@ -612,11 +629,13 @@ func (c *commandVolumeFsck) collectFilerFileIdAndPaths(dataNodeVolumeIdToVInfo m
 }
 
 // traverseFiler walks the filer namespace under path; tests replace walkFiler.
-func (c *commandVolumeFsck) traverseFiler(path string, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) error {
+func (c *commandVolumeFsck) traverseFiler(path string, genFn func(ctx context.Context, entry *filer_pb.FullEntry, outputChan chan interface{}) error, saveFn func(outputChan chan interface{}) error) (err error) {
 	if c.walkFiler != nil {
-		return c.walkFiler(path, genFn, saveFn)
+		c.walkFromSnapshot, err = c.walkFiler(path, genFn, saveFn)
+		return err
 	}
-	return doTraverseAndSaving(c.env, c.writer, path, false, false, genFn, saveFn)
+	c.walkFromSnapshot, err = doTraverseAndSavingFromSnapshot(c.env, c.writer, path, false, false, genFn, saveFn)
+	return err
 }
 
 func (c *commandVolumeFsck) findFilerChunksMissingInVolumeServers(volumeIdToVInfo map[uint32]VInfo, dataNodeId string, queuePurge func(purgeItem)) error {

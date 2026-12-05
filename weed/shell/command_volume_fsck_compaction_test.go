@@ -233,7 +233,7 @@ func compactionFsck(t *testing.T, refKeys []uint64, out *bytes.Buffer, duringWal
 		verifyNeedle:             &verify,
 		findMissingChunksInFiler: &findMissing,
 		collection:               &collection,
-		walkFiler: func(path string, genFn func(context.Context, *filer_pb.FullEntry, chan interface{}) error, saveFn func(chan interface{}) error) error {
+		walkFiler: func(path string, genFn func(context.Context, *filer_pb.FullEntry, chan interface{}) error, saveFn func(chan interface{}) error) (bool, error) {
 			ch := make(chan interface{}, len(refKeys))
 			saved := make(chan error, 1)
 			go func() { saved <- saveFn(ch) }()
@@ -250,7 +250,7 @@ func compactionFsck(t *testing.T, refKeys []uint64, out *bytes.Buffer, duringWal
 				duringWalk()
 			}
 			close(ch)
-			return <-saved
+			return true, <-saved
 		},
 		volumeServers: func(uint32) ([]pb.ServerAddress, bool) {
 			return []pb.ServerAddress{addrA, addrB}, true

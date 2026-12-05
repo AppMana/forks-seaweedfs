@@ -52,6 +52,10 @@ type volumeCheckDisk struct {
 	// absent there is provably a missing write.
 	resurrectMissingNeedles bool
 
+	// failedVolumes are the volumes whose writable-replica check failed; the
+	// read-only pass does not repair them from an unchecked source.
+	failedVolumes map[uint32]bool
+
 	ewg *ErrorWaitGroup
 }
 
@@ -164,12 +168,16 @@ func (c *commandVolumeCheckDisk) Do(args []string, commandEnv *CommandEnv, write
 		}
 	}
 
-	if err := vcd.checkWritableVolumes(volumeReplicas); err != nil {
-		return err
+	writableErr := vcd.checkWritableVolumes(volumeReplicas)
+	if writableErr != nil {
+		if summary := volumeFailureSummary(writableErr); summary == writableErr {
+			return writableErr
+		}
+		vcd.failedVolumes = failedVolumeIds(writableErr)
 	}
 	vcd.checkReadOnlyVolumes(volumeReplicas)
 
-	return vcd.ewg.Wait()
+	return volumeFailureSummary(errors.Join(writableErr, vcd.ewg.Wait()))
 }
 
 // checkWritableVolumes fixes volume replicas which are not read-only.
@@ -196,7 +204,7 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 			shouldSkip, err := vcd.shouldSkipVolume(a, b)
 			if err != nil {
 				vcd.write("error checking if volume %d should be skipped: %v", a.info.Id, err)
-				errs = append(errs, fmt.Errorf("checking volume %d on %s and %s: %w", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err))
+				errs = append(errs, failedVolume(a.info.Id, fmt.Errorf("checking volume %d on %s and %s: %w", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)))
 				// Do not repair a pair whose preflight failed. Keep checking
 				// other pairs, but fail the command rather than reporting clean.
 				writableReplicas = append(writableReplicas[:1], writableReplicas[2:]...)
@@ -210,7 +218,7 @@ func (vcd *volumeCheckDisk) checkWritableVolumes(volumeReplicas map[uint32][]*Vo
 			modified, err := vcd.syncTwoReplicas(a, b, true)
 			if err != nil {
 				vcd.write("failed to sync volumes %d on %s and %s: %v", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)
-				errs = append(errs, fmt.Errorf("sync volume %d on %s and %s: %w", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err))
+				errs = append(errs, failedVolume(a.info.Id, fmt.Errorf("sync volume %d on %s and %s: %w", a.info.Id, a.location.dataNode.Id, b.location.dataNode.Id, err)))
 			} else {
 				if modified {
 					vcd.write("synced %s and %s for volume %d", a.location.dataNode.Id, b.location.dataNode.Id, a.info.Id)
@@ -306,7 +314,8 @@ func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*Vo
 				vcd.ewg.Add(func() error {
 					_, err := vcd.syncTwoReplicas(roReplicas[0], target, true)
 					if err != nil {
-						return fmt.Errorf("compare read-only volume %d: %w", vid, err)
+						vcd.write("failed to compare read-only volume %d on %s and %s: %v", vid, roReplicas[0].location.dataNode.Id, target.location.dataNode.Id, err)
+						return failedVolume(vid, fmt.Errorf("compare read-only volume %d: %w", vid, err))
 					}
 					return nil
 				})
@@ -314,6 +323,10 @@ func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*Vo
 			continue
 		}
 
+		if vcd.failedVolumes[vid] {
+			vcd.write("not repairing read-only volume %d: its writable replicas were not checked", vid)
+			continue
+		}
 		// attempt to fix read-only replicas from known good sources
 		for _, r := range roReplicas {
 			// select a random writable source replica. we assume these are identical by this point, after the checkWritableVolumes() pass.
@@ -343,7 +356,7 @@ func (vcd *volumeCheckDisk) checkReadOnlyVolumes(volumeReplicas map[uint32][]*Vo
 					if roErr := vcd.makeVolumeReadonly(vid, r); roErr != nil {
 						return fmt.Errorf("failed to revert volume %d on %s to readonly after: %v: %v", vid, r.location.dataNode.Id, err, roErr)
 					}
-					return err
+					return failedVolume(vid, err)
 				} else {
 					if modified {
 						vcd.write("volume %d on %s is now synced to %d and writable", vid, r.location.dataNode.Id, source.location.dataNode.Id)
@@ -381,32 +394,44 @@ func (vcd *volumeCheckDisk) writeVerbose(format string, a ...any) {
 // compactionRevision reads the live compaction revision of a volume replica.
 // Zero means the volume has never been vacuumed.
 func (vcd *volumeCheckDisk) compactionRevision(replica *VolumeReplica) (revision uint32, err error) {
-	err = operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(replica.location.dataNode), vcd.grpcDialOption(), func(client volume_server_pb.VolumeServerClient) error {
+	err = vcd.retryTransient(fmt.Sprintf("compaction revision of volume %d on %s", replica.info.Id, replica.location.dataNode.Id), func() error {
+		return vcd.readCompactionRevision(replica, &revision)
+	})
+	return
+}
+
+func (vcd *volumeCheckDisk) readCompactionRevision(replica *VolumeReplica, revision *uint32) error {
+	return operation.WithVolumeServerClient(false, pb.NewServerAddressFromDataNode(replica.location.dataNode), vcd.grpcDialOption(), func(client volume_server_pb.VolumeServerClient) error {
 		resp, reqErr := client.ReadVolumeFileStatus(context.Background(), &volume_server_pb.ReadVolumeFileStatusRequest{
 			VolumeId: replica.info.Id,
 		})
 		if resp != nil {
-			revision = resp.CompactionRevision
+			*revision = resp.CompactionRevision
 		}
 		return reqErr
 	})
-	return
 }
 
 // getVolumeStatusFileCount retrieves the current file count and deleted file count
 // from a volume server via gRPC.
 func (vcd *volumeCheckDisk) getVolumeStatusFileCount(vid uint32, dn *master_pb.DataNodeInfo) (totalFileCount, deletedFileCount uint64, err error) {
-	err = operation.WithVolumeServerClient(false, pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)), vcd.grpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
+	err = vcd.retryTransient(fmt.Sprintf("status of volume %d on %s", vid, dn.Id), func() error {
+		return vcd.readVolumeStatusFileCount(vid, dn, &totalFileCount, &deletedFileCount)
+	})
+	return totalFileCount, deletedFileCount, err
+}
+
+func (vcd *volumeCheckDisk) readVolumeStatusFileCount(vid uint32, dn *master_pb.DataNodeInfo, totalFileCount, deletedFileCount *uint64) error {
+	return operation.WithVolumeServerClient(false, pb.NewServerAddressWithGrpcPort(dn.Id, int(dn.GrpcPort)), vcd.grpcDialOption(), func(volumeServerClient volume_server_pb.VolumeServerClient) error {
 		resp, reqErr := volumeServerClient.VolumeStatus(context.Background(), &volume_server_pb.VolumeStatusRequest{
 			VolumeId: uint32(vid),
 		})
 		if resp != nil {
-			totalFileCount = resp.FileCount
-			deletedFileCount = resp.FileDeletedCount
+			*totalFileCount = resp.FileCount
+			*deletedFileCount = resp.FileDeletedCount
 		}
 		return reqErr
 	})
-	return totalFileCount, deletedFileCount, err
 }
 
 // eqVolumeFileCount compares the real-time file counts of two volume replicas
@@ -841,7 +866,10 @@ func (vcd *volumeCheckDisk) writeNeedleBlobToTarget(targetVolumeServer pb.Server
 
 func (vcd *volumeCheckDisk) readIndexDatabase(db *needle_map.MemDb, collection string, volumeId uint32, volumeServer pb.ServerAddress) error {
 	var buf bytes.Buffer
-	if err := vcd.copyVolumeIndexFile(collection, volumeId, volumeServer, &buf); err != nil {
+	if err := vcd.retryTransient(fmt.Sprintf("index read of volume %d from %s", volumeId, volumeServer), func() error {
+		buf.Reset()
+		return vcd.copyVolumeIndexFile(collection, volumeId, volumeServer, &buf)
+	}); err != nil {
 		return err
 	}
 
@@ -865,12 +893,12 @@ func (vcd *volumeCheckDisk) copyVolumeIndexFile(collection string, volumeId uint
 			IgnoreSourceFileNotFound: false,
 		})
 		if err != nil {
-			return fmt.Errorf("failed to start copying volume %d%s: %v", volumeId, ext, err)
+			return fmt.Errorf("failed to start copying volume %d%s: %w", volumeId, ext, err)
 		}
 
 		err = vcd.writeToBuffer(copyFileClient, buf)
 		if err != nil {
-			return fmt.Errorf("failed to copy %d%s from %s: %v", volumeId, ext, volumeServer, err)
+			return fmt.Errorf("failed to copy %d%s from %s: %w", volumeId, ext, volumeServer, err)
 		}
 
 		return nil

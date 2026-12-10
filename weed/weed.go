@@ -1,6 +1,8 @@
 package main
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+
 	"embed"
 	"fmt"
 	"io"
@@ -48,6 +50,12 @@ func init() {
 }
 
 func main() {
+	shutdownTrace, traceErr := storagetrace.Init()
+	if traceErr != nil {
+		fmt.Fprintf(os.Stderr, "OTLP initialization: %v\n", traceErr)
+	} else {
+		defer shutdownTrace()
+	}
 	glog.MaxSize = 1024 * 1024 * 10
 	glog.MaxFileCount = 5
 	flag.Usage = usage

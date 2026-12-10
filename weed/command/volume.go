@@ -1,6 +1,8 @@
 package command
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+
 	"context"
 	"crypto/tls"
 	"net/http"
@@ -704,9 +706,9 @@ func (v VolumeServerOptions) startPublicHttpService(handler http.Handler, listen
 	}
 
 	pubHttp := httpdown.HTTP{StopTimeout: 5 * time.Minute, KillTimeout: 5 * time.Minute}
-	publicHttpDown := multiHttpdownServer{pubHttp.Serve(&http.Server{Handler: handler}, publicListener)}
+	publicHttpDown := multiHttpdownServer{pubHttp.Serve(&http.Server{Handler: storagetrace.Handler("seaweedfs.volume", handler)}, publicListener)}
 	if publicLocalListener != nil {
-		publicHttpDown = append(publicHttpDown, pubHttp.Serve(&http.Server{Handler: handler}, publicLocalListener))
+		publicHttpDown = append(publicHttpDown, pubHttp.Serve(&http.Server{Handler: storagetrace.Handler("seaweedfs.volume", handler)}, publicLocalListener))
 	}
 	go func() {
 		if err := publicHttpDown.Wait(); err != nil {
@@ -743,7 +745,7 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 		KillTimeout: time.Minute,
 		StopTimeout: 30 * time.Second,
 	}
-	httpS := &http.Server{Handler: handler}
+	httpS := &http.Server{Handler: storagetrace.Handler("seaweedfs.volume", handler)}
 
 	if viper.GetString("https.volume.ca") != "" {
 		clientCertFile := viper.GetString("https.volume.ca")
@@ -768,7 +770,7 @@ func (v VolumeServerOptions) startClusterHttpService(handler http.Handler, liste
 
 	clusterHttpServers := multiHttpdownServer{httpDown.Serve(httpS, listener)}
 	if localListener != nil {
-		localHttpS := &http.Server{Handler: handler, TLSConfig: httpS.TLSConfig}
+		localHttpS := &http.Server{Handler: storagetrace.Handler("seaweedfs.volume", handler), TLSConfig: httpS.TLSConfig}
 		clusterHttpServers = append(clusterHttpServers, httpDown.Serve(localHttpS, localListener))
 	}
 	go func() {

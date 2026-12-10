@@ -1,6 +1,8 @@
 package command
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -514,7 +516,7 @@ func (fo *FilerOptions) startFiler() {
 	// Serve "//" and ".." paths at their cleaned form instead of letting the mux
 	// redirect: its Location is double-escaped, turning non-ASCII names into
 	// percent-encoded directory names when a client follows it (#11125).
-	defaultHandler := weed_server.CleanPathHandler(defaultMux)
+	defaultHandler := storagetrace.Handler("seaweedfs.filer", weed_server.CleanPathHandler(defaultMux))
 
 	var httpServers []*http.Server
 
@@ -525,7 +527,7 @@ func (fo *FilerOptions) startFiler() {
 		if e != nil {
 			glog.Fatalf("Filer server public listener error on port %d:%v", *fo.publicPort, e)
 		}
-		publicHandler := weed_server.CleanPathHandler(publicVolumeMux)
+		publicHandler := storagetrace.Handler("seaweedfs.filer", weed_server.CleanPathHandler(publicVolumeMux))
 		publicServer := newHttpServer(publicHandler, nil)
 		httpServers = append(httpServers, publicServer)
 		go func() {
@@ -748,4 +750,3 @@ func configureEmbeddedS3Scope(options *S3Options, directory string, wholeMB int6
 	}
 	return true
 }
-

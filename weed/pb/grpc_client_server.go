@@ -1,6 +1,9 @@
 package pb
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+
 	"context"
 	"errors"
 	"fmt"
@@ -205,6 +208,9 @@ func (l *localSocketListener) Accept() (net.Conn, error) {
 
 func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
 	var options []grpc.ServerOption
+	if storagetrace.Enabled() {
+		options = append(options, grpc.StatsHandler(otelgrpc.NewServerHandler()))
+	}
 	options = append(options,
 		grpc.KeepaliveParams(keepalive.ServerParameters{
 			Time:    GrpcKeepAliveTime,    // server pings client if no activity for this long
@@ -244,6 +250,9 @@ func NewGrpcServer(opts ...grpc.ServerOption) *grpc.Server {
 //     WARNING: This is NOT thread-safe, and mutates global resolver state affecting all grpc.NewClient calls in the process.
 func GrpcDial(ctx context.Context, address string, waitForReady bool, opts ...grpc.DialOption) (*grpc.ClientConn, error) {
 	var options []grpc.DialOption
+	if storagetrace.Enabled() {
+		options = append(options, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
+	}
 
 	// Route through Unix socket if one is registered for this address's port
 	if socketPath := resolveLocalGrpcSocket(address); socketPath != "" {

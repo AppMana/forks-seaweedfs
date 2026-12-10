@@ -1,6 +1,8 @@
 package command
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -471,9 +473,9 @@ func (s3opt *S3Options) startS3Server() bool {
 	// The Vectors API rides the main -port listener whenever a weed-vector
 	// backend is reachable — /s3vectors/ in the SigV4 credential scope picks
 	// the vectors router.
-	vectorsHandler := http.Handler(router)
+	vectorsHandler := storagetrace.Handler("seaweedfs.s3", router)
 	if vectorsRouter := s3opt.vectorsRouter(s3ApiServer, grpcDialOption, masterAddresses); vectorsRouter != nil {
-		vr, mainRouter := vectorsRouter, router
+		vr, mainRouter := vectorsRouter, vectorsHandler
 		vectorsHandler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if isVectorsRequest(r) {
 				vr.ServeHTTP(w, r)

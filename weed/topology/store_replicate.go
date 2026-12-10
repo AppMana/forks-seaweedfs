@@ -5,6 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -111,7 +114,19 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			inFlightGauge.Inc()
 			defer inFlightGauge.Dec()
 
+			span := storagetrace.VolumeOperation(ctx, "seaweedfs.volume.write", uint32(volumeId))
 			localIsUnchanged, localErr = s.WriteVolumeNeedle(volumeId, n, true, fsync)
+			if span.IsRecording() {
+				span.SetAttributes(attribute.Bool("seaweedfs.replica.forwarded", r.FormValue("type") == "replicate"), attribute.Bool("seaweedfs.write.unchanged", localIsUnchanged), attribute.Bool("seaweedfs.write.fsync", fsync))
+				if localErr != nil {
+					span.SetStatus(codes.Error, "volume write failed")
+				} else if localIsUnchanged {
+					span.SetAttributes(attribute.Int64("seaweedfs.record.append_bytes", 0))
+				} else {
+					span.SetAttributes(attribute.Int64("seaweedfs.record.append_bytes", n.DiskSize(vol.Version())))
+				}
+			}
+			span.End()
 			stats.VolumeServerRequestHistogram.WithLabelValues(stats.WriteToLocalDisk).Observe(time.Since(start).Seconds())
 			if localErr != nil {
 				stats.VolumeServerHandlerCounter.WithLabelValues(stats.ErrorWriteToLocalDisk).Inc()

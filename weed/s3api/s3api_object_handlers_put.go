@@ -720,9 +720,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 
 	// Upload with auto-chunking
-	// Use context.Background() to ensure chunk uploads complete even if HTTP request is cancelled
+	// Use context.WithoutCancel(r.Context()) to ensure chunk uploads complete even if HTTP request is cancelled
 	// This prevents partial uploads and data corruption
-	chunkResult, err := operation.UploadReaderInChunks(context.Background(), dataReader, &operation.ChunkedUploadOption{
+	chunkResult, err := operation.UploadReaderInChunks(context.WithoutCancel(r.Context()), dataReader, &operation.ChunkedUploadOption{
 		ChunkSize:       chunkSize,
 		SmallFileLimit:  smallFileLimit,
 		Collection:      collection,
@@ -991,7 +991,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 	}
 
 	// Step 4: Save metadata to filer via gRPC
-	// Use context.Background() to ensure metadata save completes even if HTTP request is cancelled
+	// Use context.WithoutCancel(r.Context()) to ensure metadata save completes even if HTTP request is cancelled
 	// This matches the chunk upload behavior and prevents orphaned chunks
 	glog.V(3).Infof("putToFiler: About to create entry - dir=%s, name=%s, chunks=%d, extended keys=%d",
 		path.Dir(filePath), path.Base(filePath), len(entry.Chunks), len(entry.Extended))
@@ -1013,7 +1013,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				Condition: cond,
 			}
 			glog.V(3).Infof("putToFiler: Calling CreateEntry for %s", filePath)
-			err := filer_pb.CreateEntry(context.Background(), client, req)
+			err := filer_pb.CreateEntry(context.WithoutCancel(r.Context()), client, req)
 			// A verification key in a table bucket never becomes a prefix
 			// object: the directory it meets is a namespace, created after the
 			// handler looked.
@@ -1022,7 +1022,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				// Other keys are nested under this one. S3 keys are flat, so the key is
 				// stored on the directory they live under rather than refused.
 				entry.MarkPrefixObject()
-				err = filer_pb.CreateEntry(context.Background(), client, req)
+				err = filer_pb.CreateEntry(context.WithoutCancel(r.Context()), client, req)
 			}
 			if err != nil {
 				glog.Errorf("putToFiler: CreateEntry returned error: %v", err)
@@ -1046,9 +1046,9 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 				s3a.markOwnerUnreachable(owner)
 			}
 		} else if s3a.filerClient != nil {
-			createErr = s3a.withFilerClientFailover(context.Background(), "", false, cond == nil, create)
+			createErr = s3a.withFilerClientFailover(context.WithoutCancel(r.Context()), "", false, cond == nil, create)
 		} else {
-			createErr = s3a.withFilerClient(context.Background(), false, create)
+			createErr = s3a.withFilerClient(context.WithoutCancel(r.Context()), false, create)
 		}
 		if createErr != nil {
 			return filerErrorToS3Error(createErr)
@@ -1056,7 +1056,7 @@ func (s3a *S3ApiServer) putToFiler(r *http.Request, filePath string, dataReader 
 		entryCreated = true
 		if finalize != nil && finalize.afterCreate != nil {
 			if afterCreateCode := finalize.afterCreate(entry); afterCreateCode != s3err.ErrNone {
-				rollbackErr = s3a.rmObject(context.Background(), path.Dir(filePath), path.Base(filePath), true, false)
+				rollbackErr = s3a.rmObject(context.WithoutCancel(r.Context()), path.Dir(filePath), path.Base(filePath), true, false)
 				if rollbackErr != nil {
 					glog.Errorf("putToFiler: failed to rollback created entry for %s after post-create error: %v", filePath, rollbackErr)
 				} else {

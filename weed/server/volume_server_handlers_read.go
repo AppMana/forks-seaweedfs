@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"io"
 	"math/rand/v2"
 	"mime"
@@ -262,7 +265,14 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 	}
 
 	if hasVolume {
+		span := storagetrace.VolumeOperation(r.Context(), "seaweedfs.volume.read", uint32(volumeId))
 		count, err = vs.store.ReadVolumeNeedle(volumeId, n, readOption, onReadSizeFn)
+		if err != nil {
+			span.SetStatus(codes.Error, "volume read failed")
+		} else if span.IsRecording() {
+			span.SetAttributes(attribute.Bool("seaweedfs.read.metadata_only", readOption.IsMetaOnly), attribute.Int64("seaweedfs.read.payload_bytes", int64(len(n.Data))))
+		}
+		span.End()
 	} else if hasEcVolume {
 		count, err = vs.store.ReadEcShardNeedle(volumeId, n, onReadSizeFn)
 	}
@@ -551,7 +561,15 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 
 	ProcessRangeRequest(r, w, totalSize, mimeType, func(offset int64, size int64) (filer.DoStreamContent, error) {
 		return func(writer io.Writer) error {
-			return vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, writer, offset, size)
+			span := storagetrace.VolumeOperation(r.Context(), "seaweedfs.volume.range_read", uint32(volumeId))
+			err := vs.store.ReadVolumeNeedleDataInto(volumeId, n, readOption, writer, offset, size)
+			if err != nil {
+				span.SetStatus(codes.Error, "volume range read failed")
+			} else if span.IsRecording() {
+				span.SetAttributes(attribute.Int64("seaweedfs.read.payload_bytes", size))
+			}
+			span.End()
+			return err
 		}, nil
 	})
 

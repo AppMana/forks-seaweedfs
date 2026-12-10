@@ -1,6 +1,8 @@
 package client
 
 import (
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
+
 	"crypto/tls"
 	"crypto/x509"
 	"fmt"
@@ -61,6 +63,7 @@ func (httpClient *HTTPClient) Close() {
 
 func (httpClient *HTTPClient) Do(req *http.Request) (*http.Response, error) {
 	req.URL.Scheme = httpClient.GetHttpScheme()
+	storagetrace.Inject(req)
 	return httpClient.Client.Do(req)
 }
 

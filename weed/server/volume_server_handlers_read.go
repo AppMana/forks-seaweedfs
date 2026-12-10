@@ -270,7 +270,7 @@ func (vs *VolumeServer) GetOrHeadHandler(w http.ResponseWriter, r *http.Request)
 		if err != nil {
 			span.SetStatus(codes.Error, "volume read failed")
 		} else if span.IsRecording() {
-			span.SetAttributes(attribute.Bool("seaweedfs.read.metadata_only", readOption.IsMetaOnly), attribute.Int64("seaweedfs.read.payload_bytes", int64(len(n.Data))))
+			span.SetAttributes(attribute.String("seaweedfs.needle.id", n.Id.String()), attribute.Bool("seaweedfs.read.metadata_only", readOption.IsMetaOnly), attribute.Int64("seaweedfs.read.payload_bytes", int64(len(n.Data))))
 		}
 		span.End()
 	} else if hasEcVolume {
@@ -566,7 +566,7 @@ func (vs *VolumeServer) streamWriteResponseContent(filename string, mimeType str
 			if err != nil {
 				span.SetStatus(codes.Error, "volume range read failed")
 			} else if span.IsRecording() {
-				span.SetAttributes(attribute.Int64("seaweedfs.read.payload_bytes", size))
+				span.SetAttributes(attribute.String("seaweedfs.needle.id", n.Id.String()), attribute.Int64("seaweedfs.read.offset", offset), attribute.Int64("seaweedfs.read.payload_bytes", size))
 			}
 			span.End()
 			return err

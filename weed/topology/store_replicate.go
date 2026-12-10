@@ -117,7 +117,7 @@ func ReplicatedWrite(ctx context.Context, masterFn operation.GetMasterFn, grpcDi
 			span := storagetrace.VolumeOperation(ctx, "seaweedfs.volume.write", uint32(volumeId))
 			localIsUnchanged, localErr = s.WriteVolumeNeedle(volumeId, n, true, fsync)
 			if span.IsRecording() {
-				span.SetAttributes(attribute.Bool("seaweedfs.replica.forwarded", r.FormValue("type") == "replicate"), attribute.Bool("seaweedfs.write.unchanged", localIsUnchanged), attribute.Bool("seaweedfs.write.fsync", fsync))
+				span.SetAttributes(attribute.String("seaweedfs.needle.id", n.Id.String()), attribute.Bool("seaweedfs.replica.forwarded", r.FormValue("type") == "replicate"), attribute.Bool("seaweedfs.write.unchanged", localIsUnchanged), attribute.Bool("seaweedfs.write.fsync", fsync))
 				if localErr != nil {
 					span.SetStatus(codes.Error, "volume write failed")
 				} else if localIsUnchanged {

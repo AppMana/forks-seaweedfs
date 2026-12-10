@@ -374,7 +374,7 @@ func (c *ChunkReadAt) doReadAt(ctx context.Context, p []byte, offset int64) (n i
 
 	// Trigger prefetch for sequential reads
 	if lastChunk != nil && lastChunk.Next != nil && c.prefetchCount > 0 && !c.readerPattern.IsRandomMode() {
-		c.readerCache.MaybeCache(lastChunk.Next, c.prefetchCount)
+		c.readerCache.maybeCache(ctx, lastChunk.Next, c.prefetchCount)
 	}
 
 	// Zero the remaining bytes if a gap exists at the end
@@ -460,7 +460,7 @@ func (c *ChunkReadAt) readChunkSliceAt(ctx context.Context, buffer []byte, chunk
 		if nextChunkViews != nil && c.prefetchCount > 0 && !c.readerPattern.IsRandomMode() {
 			// Prefetch multiple chunks ahead for better sequential read throughput
 			// This keeps the network pipeline full with parallel chunk fetches
-			c.readerCache.MaybeCache(nextChunkViews, c.prefetchCount)
+			c.readerCache.maybeCache(ctx, nextChunkViews, c.prefetchCount)
 		}
 	}
 	return

@@ -13,6 +13,7 @@ import (
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	"github.com/seaweedfs/seaweedfs/weed/util/mem"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
+	"go.opentelemetry.io/otel/trace"
 )
 
 type CacheInvalidator interface {
@@ -193,6 +194,10 @@ func (rc *ReaderCache) pickOldestVictimLocked(onlyScope *ReaderCache) string {
 // This improves read throughput for sequential reads by keeping the
 // network pipeline full with parallel chunk fetches.
 func (rc *ReaderCache) MaybeCache(chunkViews *Interval[*ChunkView], count int) {
+	rc.maybeCache(context.Background(), chunkViews, count)
+}
+
+func (rc *ReaderCache) maybeCache(ctx context.Context, chunkViews *Interval[*ChunkView], count int) {
 	root := rc.rootOrSelf()
 	if root.lookupFileIdFn == nil {
 		return
@@ -273,7 +278,7 @@ func (rc *ReaderCache) MaybeCache(chunkViews *Interval[*ChunkView], count int) {
 		cacher.wg.Add(1) // the fetch, so destroy() waits even before the goroutine runs
 		root.downloaders[chunkView.FileId] = cacher
 		windowBytes += chunkAlloc
-		go cacher.startCaching()
+		go cacher.startCaching(trace.SpanContextFromContext(ctx))
 		started = append(started, cacher)
 	}
 
@@ -398,7 +403,7 @@ retry:
 	previous := stream.pin(cacher)
 	root.Unlock()
 	rc.unpin(previous)
-	go cacher.startCaching()
+	go cacher.startCaching(trace.SpanContextFromContext(ctx))
 	<-cacher.cacheStartedCh
 	n, err := rc.readFromCacher(ctx, stream, cacher, nil, buffer, offset, chunkSize)
 	return n, err
@@ -690,7 +695,7 @@ func newSingleChunkCacher(parent *ReaderCache, scope *ReaderCache, fileId string
 // startCaching downloads a chunk shared by concurrent readers.
 // The caller must s.wg.Add(1) before publishing the cacher in the
 // downloaders map, so a removal can never observe the fetch as absent.
-func (s *SingleChunkCacher) startCaching() {
+func (s *SingleChunkCacher) startCaching(parent trace.SpanContext) {
 	defer func() {
 		hasErr := s.hasCompletedError()
 		if !hasErr {
@@ -709,13 +714,10 @@ func (s *SingleChunkCacher) startCaching() {
 		return
 	}
 
-	// Intentionally use context.Background(), not a request-specific context.
-	// The downloaded chunk is a shared resource: multiple concurrent readers may
-	// wait on this same download via s.done. A request-scoped context that got
-	// cancelled would abort the download and error every other waiting reader.
-	// The download always runs to completion once started; readers that cancel
-	// individually drop out via readChunkAt's select on ctx.Done().
-	urlStrings, err := s.parent.lookupFileIdFn(context.Background(), s.chunkFileId)
+	// Concurrent readers share the fetch. Attribute it to the initiating reader
+	// while allowing it to finish after that reader disconnects.
+	ctx := trace.ContextWithSpanContext(context.Background(), parent)
+	urlStrings, err := s.parent.lookupFileIdFn(ctx, s.chunkFileId)
 	if err != nil {
 		s.setError(fmt.Errorf("operation LookupFileId %s failed, err: %v", s.chunkFileId, err))
 		return
@@ -725,9 +727,9 @@ func (s *SingleChunkCacher) startCaching() {
 		return
 	}
 
-	data, fetchErr := s.fetchChunkData(context.Background(), urlStrings)
+	data, fetchErr := s.fetchChunkData(ctx, urlStrings)
 	if fetchErr != nil {
-		data, fetchErr = s.retryFetchAfterCacheInvalidation(context.Background(), urlStrings, fetchErr)
+		data, fetchErr = s.retryFetchAfterCacheInvalidation(ctx, urlStrings, fetchErr)
 	}
 
 	// Now acquire lock to update state

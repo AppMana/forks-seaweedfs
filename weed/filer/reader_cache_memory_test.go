@@ -10,6 +10,7 @@ import (
 	"time"
 
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
+	"go.opentelemetry.io/otel/trace"
 )
 
 func TestChunkGroupReaderCacheMemory(t *testing.T) {
@@ -548,5 +549,30 @@ func TestBudgetWaiterWakesWhenTheLastReaderOfAChunkLeaves(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("download waiting for budget was not woken when the last read of chunk a ended")
+	}
+}
+
+func TestReaderCacheSharedFetchKeepsTraceWithoutReaderCancellation(t *testing.T) {
+	parent := trace.NewSpanContext(trace.SpanContextConfig{TraceID: trace.TraceID{1}, SpanID: trace.SpanID{2}, TraceFlags: trace.FlagsSampled})
+	ctx, cancel := context.WithCancel(trace.ContextWithSpanContext(context.Background(), parent))
+	defer cancel()
+	for _, prefetch := range []bool{false, true} {
+		checked := make(chan bool, 1)
+		rc := NewReaderCache(2, newMockChunkCacheForReaderCache(), func(ctx context.Context, _ string) ([]string, error) {
+			checked <- trace.SpanContextFromContext(ctx).Equal(parent) && ctx.Done() == nil
+			return []string{"unused"}, nil
+		}, nil)
+		rc.fetchChunkDataFn = func(ctx context.Context, b []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, _ string, _ util_http.RefreshUrlsFunc) (int, error) {
+			return len(b), nil
+		}
+		if prefetch {
+			rc.maybeCache(ctx, &Interval[*ChunkView]{Value: &ChunkView{FileId: "test", ChunkSize: 1024, ViewSize: 1024}}, 1)
+		} else if _, err := rc.ReadChunkAt(ctx, make([]byte, 1), "test", nil, false, 0, 1024, false); err != nil {
+			t.Fatal(err)
+		}
+		if !<-checked {
+			t.Fatalf("prefetch=%v: shared fetch lost parent or inherited cancellation", prefetch)
+		}
+		rc.destroy()
 	}
 }

@@ -277,3 +277,41 @@ func TestReaderPatternRangedReadStaysRandom(t *testing.T) {
 		t.Fatal("sustained sequential reads should restore sequential mode")
 	}
 }
+
+// Checkpoint loaders (such as safetensors/mmap or archive readers) inspect
+// header/footer metadata near EOF before streaming weights sequentially from
+// the start of the file. Sustained sequential reads below readFrontier must
+// recover sequential mode without regressing readFrontier.
+func TestReaderPatternRecoversAfterHighOffsetTouch(t *testing.T) {
+	rp := NewReaderPattern()
+	const eofOffset = 12 * 1024 * mb
+	const readSize = 128 * 1024
+
+	// Header touch followed by multiple high-offset footer/index reads trips random mode.
+	rp.MonitorReadAt(0, 64*1024)
+	rp.MonitorReadAt(eofOffset-40*mb, 64*1024)
+	rp.MonitorReadAt(eofOffset-20*mb, 64*1024)
+	rp.MonitorReadAt(eofOffset, 64*1024)
+	if !rp.IsRandomMode() {
+		t.Fatal("expected high-offset jumps to enter random mode")
+	}
+
+	// Sequential weight stream starts back near offset 64 KiB with mild readahead reordering.
+	offsets := []int64{
+		64 * 1024,
+		64*1024 + readSize,
+		64*1024 + 3*readSize,
+		64*1024 + 2*readSize,
+		64*1024 + 4*readSize,
+		64*1024 + 5*readSize,
+	}
+	for _, off := range offsets {
+		rp.MonitorReadAt(off, readSize)
+	}
+	if got := atomic.LoadInt64(&rp.readFrontier); got != eofOffset+64*1024 {
+		t.Fatalf("readFrontier regressed to %d, want %d", got, eofOffset+64*1024)
+	}
+	if rp.IsRandomMode() {
+		t.Fatal("sustained sequential stream after high-offset metadata reads stayed stuck in random mode")
+	}
+}

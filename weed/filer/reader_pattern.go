@@ -7,6 +7,7 @@ import (
 type ReaderPattern struct {
 	isSequentialCounter int64
 	readFrontier        int64 // highest (offset+size) observed across reads
+	streamFrontier      int64 // forward frontier of an active lower-offset stream after a high-offset seek
 	// forced, when non-nil, makes IsRandomMode() return this value directly,
 	// bypassing isSequentialCounter/MonitorReadAt entirely. Set via
 	// NewReaderPatternWithMode -- see ReaderCacheMode for how this is
@@ -36,6 +37,10 @@ const ModeChangeLimit = 3
 // strict contiguity absorbs reordered/concurrent readahead (multiple ReadAt can
 // be in flight at once) while still rejecting far random jumps.
 const SeqTolerance = 8 << 20 // 8 MiB
+
+// StreamReorderTolerance absorbs out-of-order concurrent FUSE readahead
+// completions on a sequential stream positioned below readFrontier.
+const StreamReorderTolerance = 2 << 20 // 2 MiB
 
 // For streaming read: only cache the first chunk
 // For random read: only fetch the requested range, instead of the whole chunk
@@ -85,15 +90,31 @@ func (rp *ReaderPattern) MonitorReadAt(offset int64, size int) {
 		}
 	}
 
-	// near = this read starts within SeqTolerance of where reads had reached.
-	// Hysteresis (the ±ModeChangeLimit counter) keeps a single outlier read from
-	// flipping the mode.
+	// near = this read starts within SeqTolerance of where reads had reached,
+	// or continues a forward stream established after a backward seek below
+	// readFrontier. Hysteresis (the ±ModeChangeLimit counter) keeps a single
+	// outlier read from flipping the mode.
 	diff := offset - frontier
 	if diff < 0 {
 		diff = -diff
 	}
+	near := diff <= SeqTolerance
+	if !near {
+		sf := atomic.LoadInt64(&rp.streamFrontier)
+		if sf > 0 && offset >= sf-StreamReorderTolerance && offset <= sf+SeqTolerance {
+			near = true
+			for {
+				cur := atomic.LoadInt64(&rp.streamFrontier)
+				if end <= cur || atomic.CompareAndSwapInt64(&rp.streamFrontier, cur, end) {
+					break
+				}
+			}
+		} else {
+			atomic.StoreInt64(&rp.streamFrontier, end)
+		}
+	}
 	counter := atomic.LoadInt64(&rp.isSequentialCounter)
-	if diff <= SeqTolerance {
+	if near {
 		if counter < ModeChangeLimit {
 			atomic.AddInt64(&rp.isSequentialCounter, 1)
 		}

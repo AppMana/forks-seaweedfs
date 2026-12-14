@@ -47,6 +47,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer/posixlock"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres2"
+	_ "github.com/seaweedfs/seaweedfs/weed/filer/postgres_flat"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis2"
 	_ "github.com/seaweedfs/seaweedfs/weed/filer/redis3"
@@ -83,6 +84,7 @@ type FilerOption struct {
 	SaveToFilerLimit          int64
 	ConcurrentUploadLimit     int64
 	ConcurrentFileUploadLimit int64
+	InflightUploadDataTimeout time.Duration
 	ShowUIDirectoryDelete     bool
 	DownloadMaxBytesPs        int64
 	DiskType                  string
@@ -128,18 +130,35 @@ type FilerOption struct {
 type FilerServer struct {
 	inFlightDataSize int64
 	inFlightUploads  int64
+	// unix nanos when this filer was first seen missing from its own lock ring;
+	// <= 0 while it is in the ring, with a new value on every reset
+	lockRingUnhealthySince atomic.Int64
+	lockRingResets         atomic.Int64
+
+	dlmHandoffMu      sync.Mutex
+	dlmHandoffRetries map[string]bool
+	dlmHandoffCtx     context.Context
+	dlmHandoffCancel  context.CancelFunc
 
 	inFlightDataLimitCond *sync.Cond
 
 	filer_pb.UnimplementedSeaweedFilerServer
-	option            *FilerOption
-	filer             *filer.Filer
-	filerGuard        *security.Guard
-	volumeGuard       *security.Guard
-	grpcDialOption    grpc.DialOption
-	chunkCache        chunk_cache.ChunkCache
-	readerCacheBudget *filer.ReaderCacheBudget
-	readerCache       *filer.ReaderCache
+	option               *FilerOption
+	filer                *filer.Filer
+	filerGuard           *security.Guard
+	basicAuth            atomic.Pointer[security.BasicAuth]
+	basicAuthFile        string
+	volumeGuard          *security.Guard
+	grpcDialOption       grpc.DialOption
+	grpcDialOptionMaster grpc.DialOption
+	grpcDialOptionVolume grpc.DialOption
+	grpcDialOptionS3     grpc.DialOption
+	chunkCache           chunk_cache.ChunkCache
+	readerCacheBudget    *filer.ReaderCacheBudget
+	readerCache          *filer.ReaderCache
+
+	grpcScope         *filerGrpcScope
+	grpcScopeSettings atomic.Pointer[grpcScopeSettings]
 
 	// metrics read from the master
 	metricsAddress     string
@@ -270,6 +289,9 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	fs = &FilerServer{
 		option:                option,
 		grpcDialOption:        security.LoadClientTLS(util.GetViper(), "grpc.filer"),
+		grpcDialOptionMaster:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.master"),
+		grpcDialOptionVolume:  security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.volume"),
+		grpcDialOptionS3:      security.LoadClientTLSForTarget(util.GetViper(), "grpc.filer", "grpc.s3"),
 		knownListeners:        make(map[int32]int32),
 		subscribers:           make(map[int32]*metadataSubscriber),
 		inFlightDataLimitCond: sync.NewCond(new(sync.Mutex)),
@@ -306,7 +328,11 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	v.SetDefault("filer.options.max_file_name_length", 255)
 	maxFilenameLength := v.GetUint32("filer.options.max_file_name_length")
 	glog.V(0).Infof("max_file_name_length %d", maxFilenameLength)
-	fs.filer = filer.NewFiler(*option.Masters, fs.grpcDialOption, option.Host, option.FilerGroup, option.Collection, option.DefaultReplication, option.DataCenter, maxFilenameLength, nil)
+	fs.filer = filer.NewFiler(*option.Masters, &filer.DialOptions{
+		Filer:  fs.grpcDialOption,
+		Master: fs.masterGrpcDialOption(),
+		Volume: fs.volumeGrpcDialOption(),
+	}, option.Host, option.FilerGroup, option.Collection, option.DefaultReplication, option.DataCenter, maxFilenameLength, nil)
 	// Peer metadata replay takes the same per-path locks, so a replayed change
 	// cannot split a local mutation's read-modify-write.
 	fs.entryLockTable = fs.filer.EntryLockTable
@@ -322,8 +348,23 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	if v.GetString("guard.white_list") != "" {
 		glog.Warningf("filer: guard.white_list is configured but the IP whitelist feature is currently disabled. See https://github.com/seaweedfs/seaweedfs/issues/7094")
 	}
-	fs.filerGuard = security.NewGuard([]string{}, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec)
-	fs.volumeGuard = security.NewGuard([]string{}, volumeSigningKey, volumeExpiresAfterSec, volumeReadSigningKey, volumeReadExpiresAfterSec)
+	fs.filerGuard = security.NewGuard([]string{}, signingKey, expiresAfterSec, readSigningKey, readExpiresAfterSec, v.GetString("jwt.filer_signing.previous_key"), v.GetString("jwt.filer_signing.read.previous_key"))
+	fs.filer.PeerContext = fs.peerContext
+	fs.filer.PeerSubscriptionContext = fs.peerSubscriptionContext
+	basicAuth, basicAuthFile := loadBasicAuth(nil, "")
+	fs.basicAuth.Store(basicAuth)
+	fs.basicAuthFile = basicAuthFile
+	fs.volumeGuard = security.NewGuard([]string{}, volumeSigningKey, volumeExpiresAfterSec, volumeReadSigningKey, volumeReadExpiresAfterSec, "", "")
+
+	fs.loadGrpcScopeConfig(v)
+	fs.grpcScope = newFilerGrpcScope(scopeConfig{
+		adminKeys:         func() (security.SigningKey, security.SigningKey) { return fs.filerGuard.VerificationKeys(true) },
+		verificationKeys:  fs.grpcScopeVerificationKeys,
+		subscriptionScope: fs.metadataSubscriptionScope,
+		requireToken:      func() bool { return fs.grpcScopeSettings.Load().requireToken },
+		leeway:            func() time.Duration { return fs.grpcScopeSettings.Load().leeway },
+		assignLifetime:    func() time.Duration { return fs.grpcScopeSettings.Load().assignLifetime },
+	}, fs)
 
 	if option.CacheSizeMBForRead > 0 || (option.CacheDirForRead != "" && option.WholeCacheSizeMBForRead > 0) {
 		scopeCacheMB := option.CacheSizeMBForRead
@@ -427,6 +468,9 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		glog.Warningf("%s cannot list existing peers: %v; retrying", option.Host, listErr)
 		time.Sleep(2 * time.Second)
 	}
+	if err := fs.filer.CheckPeerDigests(context.Background(), option.Host, existingNodes); err != nil {
+		glog.Fatalf("%s: %v", option.Host, err)
+	}
 	startFromTime := time.Now().Add(-filer.LogFlushInterval)
 	if isFresh {
 		glog.V(0).Infof("%s bootstrap from peers %+v", option.Host, existingNodes)
@@ -453,6 +497,7 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 	}
 
 	fs.filer.LoadFilerConf()
+	fs.filer.LoadNotificationWebhooks()
 
 	fs.filer.LoadRemoteStorageConfAndMapping()
 
@@ -467,10 +512,33 @@ func NewFilerServer(defaultMux, readonlyMux *http.ServeMux, option *FilerOption)
 		fs.CredentialManager.SetFilerAddressFunc(func() pb.ServerAddress {
 			return fs.option.Host
 		}, fs.grpcDialOption)
-		fs.CredentialManager.SetMasterClient(fs.filer.MasterClient, fs.grpcDialOption)
+		fs.CredentialManager.SetMasterClient(fs.filer.MasterClient, fs.s3GrpcDialOption())
 	}
 
 	return fs, nil
+}
+
+// Target-specific dial options fall back to the shared filer option, which is
+// what FilerServer literals in tests set up.
+func (fs *FilerServer) masterGrpcDialOption() grpc.DialOption {
+	if fs.grpcDialOptionMaster != nil {
+		return fs.grpcDialOptionMaster
+	}
+	return fs.grpcDialOption
+}
+
+func (fs *FilerServer) volumeGrpcDialOption() grpc.DialOption {
+	if fs.grpcDialOptionVolume != nil {
+		return fs.grpcDialOptionVolume
+	}
+	return fs.grpcDialOption
+}
+
+func (fs *FilerServer) s3GrpcDialOption() grpc.DialOption {
+	if fs.grpcDialOptionS3 != nil {
+		return fs.grpcDialOptionS3
+	}
+	return fs.grpcDialOption
 }
 
 func (fs *FilerServer) checkWithMaster() {
@@ -479,7 +547,7 @@ func (fs *FilerServer) checkWithMaster() {
 	for !isConnected {
 		fs.option.Masters.RefreshBySrvIfAvailable()
 		for _, master := range fs.option.Masters.GetInstances() {
-			readErr := operation.WithMasterServerClient(context.Background(), false, master, fs.grpcDialOption, func(masterClient master_pb.SeaweedClient) error {
+			readErr := operation.WithMasterServerClient(context.Background(), false, master, fs.masterGrpcDialOption(), func(masterClient master_pb.SeaweedClient) error {
 				resp, err := masterClient.GetMasterConfiguration(context.Background(), &master_pb.GetMasterConfigurationRequest{})
 				if err != nil {
 					return fmt.Errorf("get master %s configuration: %v", master, err)
@@ -496,9 +564,17 @@ func (fs *FilerServer) checkWithMaster() {
 	}
 }
 
+// FlushMetadataLog persists the metadata events logged so far.
+func (fs *FilerServer) FlushMetadataLog() {
+	fs.filer.LocalMetaLogBuffer.ForceFlush()
+}
+
 // Shutdown gracefully shuts down the filer server by waiting for in-flight uploads to complete.
 // This prevents data corruption when the process receives SIGTERM during active uploads.
 func (fs *FilerServer) Shutdown() {
+	if fs.dlmHandoffCancel != nil {
+		fs.dlmHandoffCancel()
+	}
 	glog.V(0).Infof("Shutting down filer")
 	if fs.posixLockSweeperStop != nil {
 		close(fs.posixLockSweeperStop)
@@ -699,7 +775,7 @@ func (fs *FilerServer) waitForClusterRemoval() {
 			// The per-query timeout shares the overall deadline, so a stalled
 			// master cannot stretch the wait past the budget.
 			queryCtx, queryCancel := context.WithTimeout(ctx, 2*time.Second)
-			nodes, err := cluster.ListExistingPeerUpdates(queryCtx, master, fs.grpcDialOption, fs.filer.MasterClient.FilerGroup, cluster.FilerType)
+			nodes, err := cluster.ListExistingPeerUpdates(queryCtx, master, fs.masterGrpcDialOption(), fs.filer.MasterClient.FilerGroup, cluster.FilerType)
 			queryCancel()
 			if err != nil {
 				// A failed query is not confirmed removal; retry until the
@@ -761,23 +837,59 @@ func (fs *FilerServer) leaveLockRing(removalTimeout time.Duration) {
 	time.Sleep(time.Until(until))
 }
 
+// loadBasicAuth reads [filer.basic_auth] from security.toml and the WEED_
+// environment alone: the shared viper merges every reload into what it held,
+// so it would keep a password the file no longer sets. Once a file is read,
+// later reads stay on it rather than search again, so a directory that turns
+// unsearchable cannot hand over a lower-priority security.toml. A non-nil
+// current is kept when the file cannot be read.
+func loadBasicAuth(current *security.BasicAuth, file string) (*security.BasicAuth, string) {
+	v, used, _ := util.ReadConfiguration("security", file)
+	if used == "" {
+		if current != nil {
+			return current, file
+		}
+		used = file
+	}
+	return security.NewBasicAuth(v.GetString("filer.basic_auth.user"), v.GetString("filer.basic_auth.password")), used
+}
+
+// FilerGuard holds the filer's reloadable jwt.filer_signing keys.
+func (fs *FilerServer) FilerGuard() *security.Guard {
+	return fs.filerGuard
+}
+
 func (fs *FilerServer) Reload() {
 	glog.V(0).Infoln("Reload filer server...")
+	previousScopeKey, _ := fs.grpcScopeVerificationKeys()
 
 	util.LoadConfiguration("security", false)
 	v := util.GetViper()
-	fs.filerGuard.UpdateSigningKeys(
-		v.GetString("jwt.filer_signing.key"),
-		v.GetInt("jwt.filer_signing.expires_after_seconds"),
-		v.GetString("jwt.filer_signing.read.key"),
-		v.GetInt("jwt.filer_signing.read.expires_after_seconds"),
-	)
+	// Turn the new credential on before the old one goes off, so a switch
+	// between Basic Auth and JWT never leaves a window with neither. Basic Auth
+	// stays on when the new JWT keys were not applied.
+	basicAuth, basicAuthFile := loadBasicAuth(fs.basicAuth.Load(), fs.basicAuthFile)
+	fs.basicAuthFile = basicAuthFile
+	if basicAuth != nil {
+		fs.basicAuth.Store(basicAuth)
+	}
+	if fs.filerGuard.ReloadSigningKeys("jwt.filer_signing") {
+		fs.basicAuth.Store(basicAuth)
+	}
 	fs.volumeGuard.UpdateSigningKeys(
 		v.GetString("jwt.signing.key"),
 		v.GetInt("jwt.signing.expires_after_seconds"),
 		v.GetString("jwt.signing.read.key"),
 		v.GetInt("jwt.signing.read.expires_after_seconds"),
+		"",
+		"",
 	)
+	if fresh, used, _ := util.ReadConfiguration("security", ""); used != "" {
+		fs.loadGrpcScopeConfig(fresh)
+	}
+	if key, _ := fs.grpcScopeVerificationKeys(); len(previousScopeKey) > 0 && len(key) == 0 {
+		glog.Warningf("filer gRPC reload: no verification key is configured; scope enforcement is now off")
+	}
 	util_http.ReloadJwtSigningReadConfig()
 }
 
@@ -800,4 +912,47 @@ func (fs *FilerServer) ReaderCache() *filer.ReaderCache {
 		return nil
 	}
 	return fs.readerCache
+}
+
+// grpcScopeSettings is replaced as one snapshot on configuration reload.
+type grpcScopeSettings struct {
+	key            security.SigningKey
+	previousKey    security.SigningKey
+	requireToken   bool
+	leeway         time.Duration
+	assignLifetime time.Duration
+}
+
+func (fs *FilerServer) loadGrpcScopeConfig(v *util.ViperProxy) {
+	v.SetDefault("jwt.filer_signing.assign_expires_after_seconds", int(security.DefaultAssignTokenLifetime/time.Second))
+	v.SetDefault("jwt.filer_signing.clock_leeway_seconds", 30)
+	v.SetDefault("jwt.filer_signing.grpc_require_token", false)
+	key := security.SigningKey(v.GetString("jwt.filer_signing.grpc_key"))
+	previousKey := security.SigningKey(v.GetString("jwt.filer_signing.grpc_previous_key"))
+	lifetime := time.Duration(v.GetInt("jwt.filer_signing.assign_expires_after_seconds")) * time.Second
+	if lifetime <= 0 {
+		lifetime = security.DefaultAssignTokenLifetime
+	}
+	leeway := time.Duration(v.GetInt("jwt.filer_signing.clock_leeway_seconds")) * time.Second
+	if leeway < 0 {
+		leeway = 0
+	}
+	// An explicit gRPC key is a separate trust domain. The shared HTTP
+	// previous_key must not authenticate scoped gRPC calls under that key.
+	// When no gRPC key is configured, grpcScopeVerificationKeys falls back to
+	// filerGuard, which retains the shared current/previous rotation pair.
+	fs.grpcScopeSettings.Store(&grpcScopeSettings{
+		key:            key,
+		previousKey:    previousKey,
+		requireToken:   v.GetBool("jwt.filer_signing.grpc_require_token"),
+		leeway:         leeway,
+		assignLifetime: lifetime,
+	})
+}
+
+func (fs *FilerServer) grpcScopeVerificationKeys() (security.SigningKey, security.SigningKey) {
+	if settings := fs.grpcScopeSettings.Load(); settings != nil && len(settings.key) > 0 {
+		return settings.key, settings.previousKey
+	}
+	return fs.filerGuard.VerificationKeys(true)
 }

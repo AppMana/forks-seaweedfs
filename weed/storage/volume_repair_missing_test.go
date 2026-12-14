@@ -56,7 +56,7 @@ func TestMissingNeedleRepairPreservesExistingRecords(t *testing.T) {
 					t.Fatal(err)
 				}
 				if state == "deleted" {
-					if _, err := v.deleteNeedle2(existing); err != nil {
+					if _, err := v.deleteNeedle2(existing, false); err != nil {
 						t.Fatal(err)
 					}
 				}
@@ -301,7 +301,7 @@ func TestMissingNeedleRepairRejectsLevelDBTombstone(t *testing.T) {
 			blob, err := v.ReadNeedleBlob(int64(offset), n.Size)
 			require.NoError(t, err)
 			size := n.Size
-			_, err = v.deleteNeedle2(n)
+			_, err = v.deleteNeedle2(n, false)
 			require.NoError(t, err)
 			if reopen {
 				v.Close()

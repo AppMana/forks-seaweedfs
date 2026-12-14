@@ -6,6 +6,7 @@ import (
 	"runtime"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"google.golang.org/protobuf/proto"
@@ -15,7 +16,10 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
-func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.Status) {
+// saveEntry stores entry at path on the filer, retrying a failed update. A
+// bestEffort update, whose outcome changes nothing for its caller, is tried
+// once and its failure logged at V(1).
+func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry, bestEffort bool) (code fuse.Status) {
 
 	parentDir, _ := path.DirAndName()
 
@@ -31,14 +35,20 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.
 	glog.V(1).Infof("save entry %s", path)
 
 	var resp *filer_pb.UpdateEntryResponse
-	err := retryMetadataFlushIf(context.Background(), func() error {
+	update := func() error {
 		var callErr error
 		resp, callErr = wfs.streamUpdateEntry(context.Background(), request)
 		return callErr
-	}, isRetryableFilerError, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
-		glog.Warningf("saveEntry %s: retrying UpdateEntry (attempt %d/%d) after %v: %v",
-			path, nextAttempt, totalAttempts, backoff, err)
-	})
+	}
+	var err error
+	if bestEffort {
+		err = update()
+	} else {
+		err = retryMetadataFlushIf(context.Background(), update, isRetryableFilerError, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
+			glog.Warningf("saveEntry %s: retrying UpdateEntry (attempt %d/%d) after %v: %v",
+				path, nextAttempt, totalAttempts, backoff, err)
+		})
+	}
 
 	if err != nil {
 		// Wrap with %w so grpcErrorToFuseStatus can still unwrap the gRPC status
@@ -46,7 +56,9 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.
 		// status.FromError would fall through to the default EIO.
 		err = fmt.Errorf("UpdateEntry dir %s: %w", path, err)
 		fuseStatus := grpcErrorToFuseStatus(err)
-		if fuseStatus == fuse.EIO {
+		if bestEffort {
+			glog.V(1).Infof("saveEntry %s: %v (best effort, not retried)", path, err)
+		} else if fuseStatus == fuse.EIO {
 			glog.Errorf("saveEntry failed for %s: %v (returning EIO)", path, err)
 		} else {
 			glog.V(1).Infof("saveEntry failed for %s: %v (returning %v)", path, err, fuseStatus)
@@ -54,10 +66,16 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.
 		return fuseStatus
 	}
 
+	wfs.applySavedEntry(path, entry, resp)
+	return fuse.OK
+}
+
+// applySavedEntry publishes an acknowledged entry with filer-side uid/gid.
+func (wfs *WFS) applySavedEntry(path util.FullPath, entry *filer_pb.Entry, resp *filer_pb.UpdateEntryResponse) {
 	if string(path) == wfs.option.FilerMountRootPath {
 		wfs.invalidateStoredRootEntry()
 	}
-
+	parentDir, _ := path.DirAndName()
 	// The mutation is acknowledged; bring any open handle for this path up
 	// to the acknowledged state — a handle opened while this save was in
 	// flight holds an older entry, and advancing its version alone would
@@ -84,7 +102,6 @@ func (wfs *WFS) saveEntry(path util.FullPath, entry *filer_pb.Entry) (code fuse.
 		wfs.inodeToPath.InvalidateChildrenCache(util.FullPath(parentDir))
 	}
 
-	return fuse.OK
 }
 
 func (wfs *WFS) mapPbIdFromFilerToLocal(entry *filer_pb.Entry) {
@@ -100,24 +117,13 @@ func (wfs *WFS) mapPbIdFromLocalToFiler(entry *filer_pb.Entry) {
 	entry.Attributes.Uid, entry.Attributes.Gid = wfs.option.UidGidMapper.LocalToFiler(entry.Attributes.Uid, entry.Attributes.Gid)
 }
 
-// sanitizeFuseName scrubs a name arriving from the kernel before it is placed
-// in a proto string field. Linux (and macOS) pass raw bytes for filenames;
-// apps like GNOME Trash produce partial files whose names contain binary
-// payloads. Proto3 `string` fields require valid UTF-8, so an unsanitized
-// name causes gRPC to fail the whole AssignVolume / CreateEntry / DeleteEntry
-// RPC with "grpc: error while marshaling: string field contains invalid
-// UTF-8", which surfaces to userspace as EIO. Sanitizing at every FUSE
-// boundary keeps filer RPCs marshalable and prevents a single ill-named file
-// from poisoning the shared gRPC channel for every other in-flight request.
-//
-// Delegates to util.SanitizeUTF8Name so the replacement character is chosen
-// in exactly one place across the codebase.
-func sanitizeFuseName(name string) string {
-	return util.SanitizeUTF8Name(name)
-}
-
+// checkName refuses a name that is not valid UTF-8 instead of rewriting it:
+// proto string fields cannot carry it, and any rewrite maps different names
+// to one entry.
 func checkName(name string) (string, fuse.Status) {
-	name = sanitizeFuseName(name)
+	if !utf8.ValidString(name) {
+		return name, fuse.Status(syscall.EILSEQ)
+	}
 	// Unix limits components to 255 bytes; Windows limits them to 255
 	// UTF-16 code units. Counting UTF-8 bytes on Windows rejects valid
 	// Japanese names. Count supplementary characters twice, without allocating.

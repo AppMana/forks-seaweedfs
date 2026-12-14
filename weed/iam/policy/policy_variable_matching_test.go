@@ -131,8 +131,8 @@ func TestPolicyVariableMatchingInActionsAndResources(t *testing.T) {
 	}
 }
 
-// TestActionResourceConsistencyWithStringConditions verifies that Actions, Resources,
-// and string conditions all use the same AWS IAM-compliant matching logic
+// TestActionResourceConsistencyWithStringConditions verifies that Actions and
+// IgnoreCase string conditions match case-insensitively while Resources do not
 func TestActionResourceConsistencyWithStringConditions(t *testing.T) {
 	engine := NewPolicyEngine()
 	config := &PolicyEngineConfig{
@@ -146,15 +146,15 @@ func TestActionResourceConsistencyWithStringConditions(t *testing.T) {
 	ctx := context.Background()
 	filerAddress := ""
 
-	// Policy that uses case-insensitive matching in all three areas
+	// Policy that uses case-insensitive action and condition patterns
 	policyDoc := &PolicyDocument{
 		Version: "2012-10-17",
 		Statement: []Statement{
 			{
 				Sid:      "CaseInsensitiveMatching",
 				Effect:   "Allow",
-				Action:   []string{"S3:GET*"},                    // Uppercase action pattern
-				Resource: []string{"arn:aws:s3:::TEST-BUCKET/*"}, // Uppercase resource pattern
+				Action:   []string{"S3:GET*"}, // Uppercase action pattern
+				Resource: []string{"arn:aws:s3:::test-bucket/*"},
 				Condition: map[string]map[string]interface{}{
 					"StringLikeIgnoreCase": {
 						"s3:RequestedRegion": "US-*", // Uppercase condition pattern
@@ -179,13 +179,80 @@ func TestActionResourceConsistencyWithStringConditions(t *testing.T) {
 	result, err := engine.Evaluate(ctx, filerAddress, evalCtx, []string{"case-insensitive-policy"})
 	require.NoError(t, err)
 
-	// All should match due to case-insensitive AWS IAM-compliant matching
 	assert.Equal(t, EffectAllow, result.Effect,
-		"Actions, Resources, and Conditions should all use case-insensitive AWS IAM matching")
+		"Actions and IgnoreCase conditions should match case-insensitively")
 
 	// Verify that matching statements were found
 	require.Len(t, result.MatchingStatements, 1,
 		"Should have exactly one matching statement")
 	assert.Equal(t, "Allow", string(result.MatchingStatements[0].Effect),
 		"Matching statement should have Allow effect")
+}
+
+func TestPolicyVariableValuesAreNotWildcards(t *testing.T) {
+	engine := NewPolicyEngine()
+	require.NoError(t, engine.Initialize(&PolicyEngineConfig{DefaultEffect: "Deny", StoreType: "memory"}))
+	require.NoError(t, engine.AddPolicy("", "home-policy", &PolicyDocument{
+		Version: "2012-10-17",
+		Statement: []Statement{
+			{
+				Effect:   "Allow",
+				Action:   []string{"s3:GetObject"},
+				Resource: []string{"arn:aws:s3:::home/${jwt:email}/*"},
+			},
+			{
+				Effect:   "Allow",
+				Action:   []string{"s3:ListBucket"},
+				Resource: []string{"arn:aws:s3:::home"},
+				Condition: map[string]map[string]interface{}{
+					"StringLike": {"s3:prefix": []string{"${jwt:email}/*"}},
+				},
+			},
+			{
+				Effect:   "Allow",
+				Action:   []string{"s3:PutObject"},
+				Resource: []string{"arn:aws:s3:::home/*"},
+				Condition: map[string]map[string]interface{}{
+					"StringLikeIgnoreCase": {"s3:prefix": "${jwt:email}/*"},
+				},
+			},
+		},
+	}))
+
+	object := "arn:aws:s3:::home/alice@corp.com/secret.txt"
+	tests := []struct {
+		name     string
+		email    string
+		action   string
+		resource string
+		prefix   string
+		want     Effect
+	}{
+		{"owner get", "alice@corp.com", "s3:GetObject", object, "", EffectAllow},
+		{"other user get", "bob@corp.com", "s3:GetObject", object, "", EffectDeny},
+		{"star email get", "*@corp.com", "s3:GetObject", object, "", EffectDeny},
+		{"bare star get", "*", "s3:GetObject", object, "", EffectDeny},
+		{"question mark get", "?lice@corp.com", "s3:GetObject", object, "", EffectDeny},
+		{"literal star owner get", "*@corp.com", "s3:GetObject", "arn:aws:s3:::home/*@corp.com/x", "", EffectAllow},
+		{"owner list", "alice@corp.com", "s3:ListBucket", "arn:aws:s3:::home", "alice@corp.com/", EffectAllow},
+		{"star list", "*", "s3:ListBucket", "arn:aws:s3:::home", "alice@corp.com/", EffectDeny},
+		{"owner put ignore case", "Alice@corp.com", "s3:PutObject", object, "alice@corp.com/", EffectAllow},
+		{"star put ignore case", "*", "s3:PutObject", object, "alice@corp.com/", EffectDeny},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			requestContext := map[string]interface{}{"jwt:email": tt.email}
+			if tt.prefix != "" {
+				requestContext["s3:prefix"] = tt.prefix
+			}
+			result, err := engine.Evaluate(context.Background(), "", &EvaluationContext{
+				Principal:      "user",
+				Action:         tt.action,
+				Resource:       tt.resource,
+				RequestContext: requestContext,
+			}, []string{"home-policy"})
+			require.NoError(t, err)
+			assert.Equal(t, tt.want, result.Effect)
+		})
+	}
 }

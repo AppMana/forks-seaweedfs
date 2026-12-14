@@ -21,7 +21,7 @@ func TestPublishedImageMigratesLegacyCache(t *testing.T) {
 		t.Fatal("digest-pinned image required")
 	}
 	source, target := t.TempDir(), t.TempDir()
-	old := NewTieredChunkCache(0, source, 8, 1<<20)
+	old := NewTieredChunkCache(0, source, 8, 1<<20, nil)
 	const id = "42,0100000002"
 	payload := bytes.Repeat([]byte("legacy-image-payload"), 100000)
 	old.SetChunk(id, payload)

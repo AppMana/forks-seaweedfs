@@ -18,8 +18,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/mount/winfsp"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
-	"github.com/seaweedfs/seaweedfs/weed/security"
-	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/grace"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -111,6 +109,11 @@ func RunMountWindows(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println(err)
 		return false
 	}
+	cacheMinFree, parseErr := parseCacheMinFreeSpace(option)
+	if parseErr != nil {
+		fmt.Println(parseErr)
+		return false
+	}
 
 	// basic checks
 	chunkSizeLimitMB := *mountOptions.chunkSizeLimitMB
@@ -121,6 +124,14 @@ func RunMountWindows(option *MountOptions, umask os.FileMode) bool {
 	readerCacheMode, err := parseReaderCacheMode(*mountOptions.readerCacheMode)
 	if err != nil {
 		fmt.Println(err.Error())
+		return false
+	}
+	if *option.idmap {
+		fmt.Println("-idmap is only supported on Linux")
+		return false
+	}
+	if err := checkFilerTokenFile(option); err != nil {
+		fmt.Println(err)
 		return false
 	}
 
@@ -166,6 +177,9 @@ func RunMountWindows(option *MountOptions, umask os.FileMode) bool {
 	if err != nil {
 		glog.Fatalf("Failed to listen on %s: %v", *option.localSocket, err)
 	}
+	removeMountSocket := mountSocketCleanup(*option.localSocket)
+	defer removeMountSocket()
+	grace.OnInterrupt(removeMountSocket)
 
 	uid, gid := windowsMountIdentity(option)
 	mountMode := os.ModeDir | os.FileMode(0777)&^umask
@@ -189,60 +203,29 @@ func RunMountWindows(option *MountOptions, umask os.FileMode) bool {
 		}
 	}
 
-	seaweedFileSystem := mount.NewSeaweedFileSystem(&mount.Option{
-		OnRemoteMetadataEvent:       onRemoteMetadataEvent,
-		MountDirectory:              dir,
-		FilerAddresses:              filerAddresses,
-		GrpcDialOption:              grpcDialOption,
-		FilerSigningKey:             security.SigningKey(util.GetViper().GetString("jwt.filer_signing.key")),
-		FilerSigningExpiresAfterSec: util.GetViper().GetInt("jwt.filer_signing.expires_after_seconds"),
-		FilerMountRootPath:          mountRoot,
-		MountRootsFile:              *option.mountRoots,
-		Collection:                  *option.collection,
-		Replication:                 *option.replication,
-		TtlSec:                      int32(*option.ttlSec),
-		DiskType:                    types.ToDiskType(*option.diskType),
-		ChunkSizeLimit:              int64(chunkSizeLimitMB) * 1024 * 1024,
-		ConcurrentWriters:           *option.concurrentWriters,
-		ConcurrentReaders:           *option.concurrentReaders,
-		ReaderCacheMode:             readerCacheMode,
-		ReaderCacheSizeMB:           *option.readerCacheSizeMB,
-		CacheDirMaxEntries:          *option.cacheDirMaxEntries,
-		LogicalDiskUsage:            *option.logicalDiskUsage,
-		EagerFilerCreate:            true,
-		CacheDirForRead:             cacheDirForRead,
-		SharedChunkCacheDir:         peerStringOrEmpty(option.sharedChunkCacheDir),
-		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
-		WholeCacheSizeMBForRead:     wholeCacheSizeOrZero(option.wholeCacheSizeMB),
-		CacheMinFreePercent:         intOrZero(option.cacheMinFreePercent),
-		CacheDirForWrite:            cacheDirForWrite,
-		WriteBufferSizeMB:           *option.writeBufferSizeMB,
-		CacheMetaTTlSec:             *option.cacheMetaTtlSec,
-		DataCenter:                  *option.dataCenter,
-		Quota:                       int64(*option.collectionQuota) * 1024 * 1024,
-		MountUid:                    uid,
-		MountGid:                    gid,
-		MountMode:                   mountMode,
-		MountCtime:                  time.Now(),
-		MountMtime:                  time.Now(),
-		Umask:                       umask,
-		VolumeServerAccess:          *mountOptions.volumeServerAccess,
-		Cipher:                      cipher,
-		UidGidMapper:                uidGidMapper,
-		IncludeSystemEntries:        *option.includeSystemEntries,
-		DisableXAttr:                *option.disableXAttr,
-		IsMacOs:                     false,
-		MetadataFlushSeconds:        *option.metadataFlushSeconds,
-		DirIdleEvictSec:             *option.dirIdleEvictSec,
-		EnableDistributedLock:       option.distributedLock != nil && *option.distributedLock,
-		WritebackCache:              option.writebackCache != nil && *option.writebackCache,
-		PosixDirNlink:               option.posixDirNlink != nil && *option.posixDirNlink,
-		// Peer chunk sharing
-		PeerEnabled:    option.peerEnabled != nil && *option.peerEnabled,
-		PeerListen:     peerStringOrEmpty(option.peerListen),
-		PeerAdvertise:  peerStringOrEmpty(option.peerAdvertise),
-		PeerDataCenter: peerStringOrEmpty(option.peerDataCenter),
-		PeerRack:       peerStringOrEmpty(option.peerRack),
+	seaweedFileSystem := buildSeaweedFileSystem(option, fileSystemParams{
+		onRemoteMetadataEvent: onRemoteMetadataEvent,
+		mountRoots:            *option.mountRoots,
+		dir:                   dir,
+		mountRoot:             mountRoot,
+		filerAddresses:        filerAddresses,
+		grpcDialOption:        grpcDialOption,
+		cipher:                cipher,
+		uidGidMapper:          uidGidMapper,
+		uid:                   uid,
+		gid:                   gid,
+		mountMode:             mountMode,
+		mountCtime:            time.Now(),
+		umask:                 umask,
+		chunkSizeLimitMB:      chunkSizeLimitMB,
+		readerCacheMode:       readerCacheMode,
+		cacheDirForRead:       cacheDirForRead,
+		cacheDirForWrite:      cacheDirForWrite,
+		cacheMinFree:          cacheMinFree,
+		// WinFsp posts the cleanup and close that carry the flush after
+		// CloseHandle has already returned, so entry creation cannot wait
+		// for the flush the way it does when close(2) runs it synchronously.
+		eagerFilerCreate: true,
 	})
 
 	if !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
@@ -255,10 +238,11 @@ func RunMountWindows(option *MountOptions, umask os.FileMode) bool {
 	// os.Interrupt by the Go runtime; the CSI mount supervisor stops this
 	// process with a console ctrl event for a clean unmount.
 	grace.OnInterrupt(func() {
+		// The filesystem's own hook runs next and drains queued writeback
+		// flushes for at most 30 s, keeping the write cache if they are not done.
 		if !host.Unmount() {
 			glog.Errorf("failed to unmount %s", dir)
 		}
-		seaweedFileSystem.WaitForAsyncFlush()
 	})
 
 	seaweedFileSystem.Init(nil)

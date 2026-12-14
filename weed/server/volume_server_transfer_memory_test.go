@@ -64,7 +64,7 @@ func newTransferTestServer(t *testing.T, needles int, uploadLimit, downloadLimit
 
 	vs := &VolumeServer{
 		store:                       store,
-		guard:                       security.NewGuard(nil, "", 0, "", 0),
+		guard:                       security.NewGuard(nil, "", 0, "", 0, "", ""),
 		concurrentUploadLimit:       uploadLimit,
 		concurrentDownloadLimit:     downloadLimit,
 		inflightUploadDataTimeout:   60 * time.Second,

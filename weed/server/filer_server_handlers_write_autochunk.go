@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
 	"math"
 	"net/http"
@@ -19,10 +20,13 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/operation"
+	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/constants"
+	"google.golang.org/grpc/codes"
+	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/proto"
 )
 
@@ -48,22 +52,28 @@ func (fs *FilerServer) autoChunk(ctx context.Context, w http.ResponseWriter, r *
 	if err != nil {
 		errStr := err.Error()
 		switch {
+		case errors.Is(err, ErrReadOnly):
+			writeJsonError(w, r, http.StatusInsufficientStorage, err)
 		case errStr == constants.ErrMsgOperationNotPermitted:
 			writeJsonError(w, r, http.StatusForbidden, err)
 		case strings.HasPrefix(errStr, "read input:") || errStr == io.ErrUnexpectedEOF.Error():
 			writeJsonError(w, r, util.HttpStatusCancelled, err)
 		case strings.HasSuffix(errStr, "is a file") || strings.HasSuffix(errStr, "already exists"):
 			writeJsonError(w, r, http.StatusConflict, err)
-		case errStr == constants.ErrMsgBadDigest,
+		case strings.HasPrefix(errStr, constants.ErrMsgSaveInsideTooLarge):
+			writeJsonError(w, r, http.StatusRequestEntityTooLarge, err)
+		case strings.HasPrefix(errStr, constants.ErrMsgInvalidOffset),
+			errStr == constants.ErrMsgBadDigest,
 			errStr == constants.ErrMsgAppendSaveInsideChunked,
 			errStr == constants.ErrMsgAppendInlineMode,
-			errStr == constants.ErrMsgOffsetWriteInline:
+			errStr == constants.ErrMsgOffsetWriteInline,
+			errStr == constants.ErrMsgPartialWriteRemoteOnly:
 			writeJsonError(w, r, http.StatusBadRequest, err)
 		default:
 			writeJsonError(w, r, http.StatusInternalServerError, err)
 		}
 	} else if reply != nil {
-		if len(md5bytes) > 0 {
+		if len(md5bytes) > 0 && !util.DigestIsSha256() {
 			md5InBase64 := util.Base64Encode(md5bytes)
 			w.Header().Set("Content-MD5", md5InBase64)
 		}
@@ -96,21 +106,7 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	if so.SaveInside {
-		buf := bufPool.Get().(*bytes.Buffer)
-		buf.Reset()
-		if _, err := buf.ReadFrom(part1); err != nil {
-			bufPool.Put(buf)
-			return nil, nil, fmt.Errorf("read input: %w", err)
-		}
-		md5bytes = util.Md5(buf.Bytes())
-		headerMd5 := r.Header.Get("Content-Md5")
-		if headerMd5 != "" && !(util.Base64Encode(md5bytes) == headerMd5 || fmt.Sprintf("%x", md5bytes) == headerMd5) {
-			bufPool.Put(buf)
-			return nil, nil, errors.New(constants.ErrMsgBadDigest)
-		}
-		filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
-		bufPool.Put(buf)
-		return
+		return fs.saveInsideEntry(ctx, r, part1, fileName, contentType, so, chunkSize)
 	}
 
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, part1, chunkSize, fileName, contentType, contentLength, so)
@@ -119,8 +115,7 @@ func (fs *FilerServer) doPostAutoChunk(ctx context.Context, w http.ResponseWrite
 	}
 
 	md5bytes = md5Hash.Sum(nil)
-	headerMd5 := r.Header.Get("Content-Md5")
-	if headerMd5 != "" && !(util.Base64Encode(md5bytes) == headerMd5 || fmt.Sprintf("%x", md5bytes) == headerMd5) {
+	if contentMd5Mismatch(uploadBodyMd5(md5bytes, md5Hash), r.Header.Get("Content-Md5")) {
 		fs.filer.DeleteUncommittedChunks(ctx, fileChunks)
 		return nil, nil, errors.New(constants.ErrMsgBadDigest)
 	}
@@ -145,6 +140,10 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 		return nil, nil, err
 	}
 
+	if so.SaveInside {
+		return fs.saveInsideEntry(ctx, r, r.Body, fileName, contentType, so, chunkSize)
+	}
+
 	fileChunks, md5Hash, chunkOffset, err, smallContent := fs.uploadRequestToChunks(ctx, w, r, r.Body, chunkSize, fileName, contentType, contentLength, so)
 
 	if err != nil {
@@ -152,8 +151,7 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 	}
 
 	md5bytes = md5Hash.Sum(nil)
-	headerMd5 := r.Header.Get("Content-Md5")
-	if headerMd5 != "" && !(util.Base64Encode(md5bytes) == headerMd5 || fmt.Sprintf("%x", md5bytes) == headerMd5) {
+	if contentMd5Mismatch(uploadBodyMd5(md5bytes, md5Hash), r.Header.Get("Content-Md5")) {
 		fs.filer.DeleteUncommittedChunks(ctx, fileChunks)
 		return nil, nil, errors.New(constants.ErrMsgBadDigest)
 	}
@@ -164,6 +162,50 @@ func (fs *FilerServer) doPutAutoChunk(ctx context.Context, w http.ResponseWriter
 	}
 
 	return
+}
+
+// saveInsideMaxBytes bounds a body stored as inline content, which is held in
+// memory whole; config files are far smaller.
+const saveInsideMaxBytes = 16 << 20
+
+// saveInsideEntry stores the whole body as the entry's inline content, as
+// /etc files and saveInside=true uploads are kept, with no chunks.
+func (fs *FilerServer) saveInsideEntry(ctx context.Context, r *http.Request, body io.Reader, fileName, contentType string, so *operation.StorageOption, chunkSize int32) (filerResult *FilerPostResult, md5bytes []byte, replyerr error) {
+	// Inline content is always written whole, so an offset into it cannot be honoured.
+	if offset, err := requestOffset(r); err != nil {
+		return nil, nil, err
+	} else if offset > 0 {
+		return nil, nil, errors.New(constants.ErrMsgOffsetWriteInline)
+	}
+	buf := bufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer bufPool.Put(buf)
+	if _, err := buf.ReadFrom(io.LimitReader(body, saveInsideMaxBytes+1)); err != nil {
+		return nil, nil, fmt.Errorf("read input: %w", err)
+	}
+	if buf.Len() > saveInsideMaxBytes {
+		return nil, nil, fmt.Errorf("%s: over %d bytes", constants.ErrMsgSaveInsideTooLarge, saveInsideMaxBytes)
+	}
+	md5bytes = util.Md5(buf.Bytes())
+	if contentMd5Mismatch(util.BodyMd5Of(md5bytes, buf.Bytes()), r.Header.Get("Content-Md5")) {
+		return nil, nil, errors.New(constants.ErrMsgBadDigest)
+	}
+	filerResult, replyerr, _ = fs.saveMetaData(ctx, r, fileName, contentType, so, chunkSize, md5bytes, nil, int64(buf.Len()), buf.Bytes())
+	return
+}
+
+// requestOffset parses ?offset, which when present must be a non-negative integer.
+func requestOffset(r *http.Request) (int64, error) {
+	query := r.URL.Query()
+	if !query.Has("offset") {
+		return 0, nil
+	}
+	offset := query.Get("offset")
+	n, err := strconv.ParseInt(offset, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("%s: '%s'", constants.ErrMsgInvalidOffset, offset)
+	}
+	return n, nil
 }
 
 func isAppend(r *http.Request) bool {
@@ -192,6 +234,9 @@ func (fs *FilerServer) requestChunkSize(query url.Values) int32 {
 
 func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fileName string) error {
 	fullPath := fs.fixFilePath(ctx, r, fileName)
+	if fs.filer.FilerConf.MatchStorageRule(fullPath).ReadOnly {
+		return fmt.Errorf("%w: %s", ErrReadOnly, fullPath)
+	}
 	enforced, err := fs.wormEnforcedForEntry(ctx, fullPath)
 	if err != nil {
 		return err
@@ -204,8 +249,8 @@ func (fs *FilerServer) checkPermissions(ctx context.Context, r *http.Request, fi
 }
 
 func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string) (bool, error) {
-	rule := fs.filer.FilerConf.MatchStorageRule(fullPath)
-	if !rule.GetWorm() {
+	conf := fs.filer.FilerConf
+	if !conf.MatchStorageRule(fullPath).GetWorm() {
 		return false, nil
 	}
 
@@ -218,24 +263,7 @@ func (fs *FilerServer) wormEnforcedForEntry(ctx context.Context, fullPath string
 		return false, err
 	}
 
-	// worm is not enforced
-	if entry.WORMEnforcedAtTsNs == 0 {
-		return false, nil
-	}
-
-	// worm will never expire
-	if rule.WormRetentionTimeSeconds == 0 {
-		return true, nil
-	}
-
-	enforcedAt := time.Unix(0, entry.WORMEnforcedAtTsNs)
-
-	// worm is expired
-	if time.Now().Sub(enforcedAt).Seconds() >= float64(rule.WormRetentionTimeSeconds) {
-		return false, nil
-	}
-
-	return true, nil
+	return conf.WormEnforced(fullPath, entry.WORMEnforcedAtTsNs), nil
 }
 
 func (fs *FilerServer) fixFilePath(ctx context.Context, r *http.Request, fileName string) string {
@@ -274,6 +302,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 
 	// fix the path
 	path := fs.fixFilePath(ctx, r, fileName)
+	if fs.filer.FilerConf.MatchStorageRule(path).ReadOnly {
+		replyerr = fmt.Errorf("%w: %s", ErrReadOnly, path)
+		return
+	}
 
 	var entry *filer.Entry
 	var newChunks []*filer_pb.FileChunk
@@ -287,7 +319,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	// when it is an append
 	if isAppend || isOffsetWrite {
 		if fs.filer.Dlm != nil && len(fs.filer.Dlm.LockRing.GetSnapshot()) > 1 {
-			lockClient := cluster.NewLockClient(fs.grpcDialOption, fs.option.Host)
+			lockClient := fs.newLockClient()
 			distributedLock = lockClient.NewBlockingLongLivedLock(path, string(fs.option.Host), 0)
 			if distributedLock == nil {
 				replyerr = fmt.Errorf("failed to acquire lock for %s; retry the request", path)
@@ -307,6 +339,10 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			return
 		}
 		if existingEntry != nil {
+			if existingEntry.IsInRemoteOnly() && (len(fileChunks) > 0 || len(content) > 0) {
+				replyerr = errors.New(constants.ErrMsgPartialWriteRemoteOnly)
+				return
+			}
 			existingSnapshot = existingEntry.ToProtoEntry()
 			entry = cloneEntryForAppend(existingEntry)
 		}
@@ -423,6 +459,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			// New request chunks start at offset zero; append them after the
 			// existing chunk-backed file.
 			if isAppend {
+				entry.FileSize = entry.Size()
 				for _, chunk := range fileChunks {
 					chunk.Offset += int64(entry.FileSize)
 				}
@@ -466,6 +503,7 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 	}
 
 	// maybe compact entry chunks
+	unmanifested := mergedChunks
 	mergedChunks, replyerr = filer.MaybeManifestize(fs.saveAsChunk(ctx, so), fs.filer.DeleteChunksNotRecursive, mergedChunks)
 	if replyerr != nil {
 		glog.V(0).InfofCtx(ctx, "manifestize %s: %v", r.RequestURI, replyerr)
@@ -508,6 +546,9 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 		}
 	}
 
+	// The recheck below reads the path; handing it to the create saves that a
+	// third lookup of the same entry follows.
+	var existingForWrite *filer.Entry
 	if isAppend || isOffsetWrite {
 		if distributedLock != nil && !distributedLock.IsLocked() {
 			replyerr = fmt.Errorf("lost distributed lock for %s; retry the request", path)
@@ -525,14 +566,56 @@ func (fs *FilerServer) saveMetaData(ctx context.Context, r *http.Request, fileNa
 			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
 			return
 		}
+		existingForWrite = freshEntry
+	} else if fs.entryLockTable != nil {
+		// CreateEntry deletes the chunks of the entry it replaces, so concurrent
+		// overwrites must not both replace the same entry.
+		pathLock := fs.entryLockTable.AcquireLock("CreateEntry", util.FullPath(path), util.ExclusiveLock)
+		defer fs.entryLockTable.ReleaseLock(util.FullPath(path), pathLock)
 	}
 
-	dbErr := fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, nil, false, false, nil, skipCheckParentDirEntry(r), so.MaxFileNameLength)
+	var dbErr error
+	routed := false
+	if isAppend || isOffsetWrite {
+		routed, dbErr = fs.forwardToWriteOwner(ctx, entryRouteKey(util.FullPath(path)), func(owner pb.ServerAddress) error {
+			return pb.WithFilerClient(false, 0, owner, fs.grpcDialOption, func(client filer_pb.SeaweedFilerClient) error {
+				dir, _ := entry.FullPath.DirAndName()
+				forwardCtx := fs.withHTTPForwardAuthContext(context.WithoutCancel(ctx), r)
+				return filer_pb.CreateEntry(forwardCtx, client, &filer_pb.CreateEntryRequest{
+					Directory:                dir,
+					Entry:                    entry.ToProtoEntry(),
+					IsMoved:                  true,
+					SkipCheckParentDirectory: skipCheckParentDirEntry(r),
+					Fsync:                    filer.SyncWrite(ctx),
+					Condition: &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{
+						Kind:          filer_pb.WriteCondition_IF_ENTRY_EQUAL,
+						ExpectedEntry: existingSnapshot,
+					}}},
+				})
+			})
+		})
+	}
+	if !routed {
+		dbErr = fs.filer.CreateEntry(context.WithoutCancel(ctx), entry, existingForWrite, false, false, nil, skipCheckParentDirEntry(r), so.MaxFileNameLength)
+	}
 	if dbErr != nil {
 		replyerr = dbErr
 		filerResult.Error = dbErr.Error()
 		glog.V(0).InfofCtx(ctx, "failing to write %s to filer server : %v", path, dbErr)
-		if inlineAppendConverted {
+		switch {
+		case routed && errors.Is(dbErr, filer_pb.ErrPreconditionFailed):
+			replyerr = fmt.Errorf("entry %s changed during append; retry the request", path)
+		case routed && status.Code(dbErr) == codes.Unauthenticated:
+			// The owner refused the call before running it. A new manifest can
+			// list committed chunks, so only its own blob is deleted.
+			if !inlineAppendConverted {
+				fs.filer.DeleteChunksNotRecursive(filer.DoMinusChunks(mergedChunks, unmanifested))
+			}
+		case routed:
+			// The owner may have committed before the reply was lost, and a
+			// separate local store may not hold that commit yet.
+			uncommittedChunks = nil
+		case inlineAppendConverted:
 			uncommittedChunks = fs.inlineAppendChunksNotReferenced(ctx, util.FullPath(path), mergedChunks)
 		}
 	} else {
@@ -678,4 +761,59 @@ func (fs *FilerServer) mkdir(ctx context.Context, w http.ResponseWriter, r *http
 		glog.V(0).InfofCtx(ctx, "failing to create dir %s on filer server : %v", path, dbErr)
 	}
 	return filerResult, replyerr
+}
+
+// contentMd5Mismatch compares the body's MD5, from util.BodyMd5, with the
+// client's Content-MD5, base64 or hex. bodyMd5 is nil only under fips140=only
+// with digest sha256, where no MD5 can be computed, and Content-MD5 then goes
+// unchecked.
+func contentMd5Mismatch(bodyMd5 []byte, headerMd5 string) bool {
+	if headerMd5 == "" || bodyMd5 == nil {
+		return false
+	}
+	return util.Base64Encode(bodyMd5) != headerMd5 && fmt.Sprintf("%x", bodyMd5) != headerMd5
+}
+
+// uploadHash is the content digest of an upload, which also feeds a separate
+// MD5 of the body for the client's Content-MD5.
+type uploadHash struct {
+	hash.Hash
+	contentMd5 hash.Hash
+}
+
+// newUploadHash returns the content digest hash for an upload of r's body. It
+// is an uploadHash when r carries Content-MD5 and the content digest is not
+// itself an MD5 (see util.NewContentMd5), else the plain digest; r may be nil.
+// The MD5 rides on the digest hash rather than on the body reader, so the
+// body's path through the upload stays as it is in every digest mode.
+func newUploadHash(r *http.Request) hash.Hash {
+	digest := util.NewMd5()
+	if r == nil || r.Header.Get("Content-Md5") == "" {
+		return digest
+	}
+	contentMd5 := util.NewContentMd5()
+	if contentMd5 == nil {
+		return digest
+	}
+	return &uploadHash{Hash: digest, contentMd5: contentMd5}
+}
+
+func (h *uploadHash) Write(p []byte) (int, error) {
+	h.contentMd5.Write(p)
+	return h.Hash.Write(p)
+}
+
+func (h *uploadHash) Reset() {
+	h.Hash.Reset()
+	h.contentMd5.Reset()
+}
+
+// uploadBodyMd5 returns the body's MD5 for a Content-MD5 check, as
+// util.BodyMd5 does, given the content digest and the hash from newUploadHash.
+func uploadBodyMd5(contentDigest []byte, md5Hash hash.Hash) []byte {
+	var contentMd5 hash.Hash
+	if h, ok := md5Hash.(*uploadHash); ok {
+		contentMd5 = h.contentMd5
+	}
+	return util.BodyMd5(contentDigest, contentMd5)
 }

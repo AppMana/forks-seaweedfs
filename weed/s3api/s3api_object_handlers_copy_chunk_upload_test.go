@@ -1,6 +1,7 @@
 package s3api
 
 import (
+	"reflect"
 	"runtime"
 	"testing"
 
@@ -21,7 +22,7 @@ func TestNewChunkUploadOption_NoPayloadBuffer(t *testing.T) {
 		Fsync: true,
 	}
 
-	opt := newChunkUploadOption(assign, true)
+	opt := newChunkUploadOption(assign, true, "")
 	if opt.BytesBuffer != nil {
 		t.Fatalf("BytesBuffer = %p (cap %d), want nil: the upload streams the payload",
 			opt.BytesBuffer, opt.BytesBuffer.Cap())
@@ -43,10 +44,27 @@ func TestNewChunkUploadOption_NoPayloadBuffer(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	for i := 0; i < calls; i++ {
-		_ = newChunkUploadOption(assign, false)
+		_ = newChunkUploadOption(assign, false, "")
 	}
 	runtime.ReadMemStats(&after)
 	if perCall := (after.TotalAlloc - before.TotalAlloc) / calls; perCall > 4096 {
 		t.Errorf("newChunkUploadOption allocates %d bytes per call, want well under a chunk", perCall)
+	}
+}
+
+// TestNewChunkUploadOption_ContentLocation checks that copied chunks record the
+// destination object path, and record nothing when it is unknown.
+func TestNewChunkUploadOption_ContentLocation(t *testing.T) {
+	assign := &filer_pb.AssignVolumeResponse{
+		FileId:   "3,01",
+		Location: &filer_pb.Location{Url: "v:8080"},
+	}
+
+	want := map[string]string{"Seaweed-Content-Location": "/buckets/b/a%20b"}
+	if got := newChunkUploadOption(assign, false, "/buckets/b/a b").PairMap; !reflect.DeepEqual(got, want) {
+		t.Errorf("PairMap = %v, want %v", got, want)
+	}
+	if got := newChunkUploadOption(assign, false, "").PairMap; got != nil {
+		t.Errorf("PairMap for unknown path = %v, want nil", got)
 	}
 }

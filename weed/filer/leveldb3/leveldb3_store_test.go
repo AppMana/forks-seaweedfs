@@ -2,9 +2,13 @@ package leveldb
 
 import (
 	"context"
+	"errors"
 	"math"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/pb"
@@ -205,5 +209,97 @@ func TestListDirectoryPrefixedEntries_StartBelowPrefix(t *testing.T) {
 	}
 	if len(names) != 1 || names[0] != "item-b.versions" {
 		t.Fatalf("want [item-b.versions], got %v", names)
+	}
+}
+
+func TestBucketEventsStayInsideStoreDir(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "store")
+	store := &LevelDB3Store{}
+	if err := store.initialize(dir); err != nil {
+		t.Fatal(err)
+	}
+	defer store.Shutdown()
+
+	sentinel := filepath.Join(parent, "keep")
+	if err := os.WriteFile(sentinel, []byte("keep"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	// Checked after each create, before the matching delete could remove the
+	// evidence of a db opened in the wrong place.
+	assertNothingEscaped := func(bucket string) {
+		t.Helper()
+		for _, p := range []string{filepath.Join(parent, "outside"), filepath.Join(parent, "CURRENT"), filepath.Join(dir, "x", "y")} {
+			if _, err := os.Stat(p); !os.IsNotExist(err) {
+				t.Fatalf("bucket %q event created %s: %v", bucket, p, err)
+			}
+		}
+	}
+	store.OnBucketCreation("x")
+	for _, bucket := range []string{"..", ".", "../outside", "", DEFAULT, "x/../" + DEFAULT, "x/y"} {
+		store.OnBucketCreation(bucket)
+		assertNothingEscaped(bucket)
+		store.OnBucketDeletion(bucket)
+	}
+	if _, err := os.Stat(sentinel); err != nil {
+		t.Fatalf("bucket events removed %s: %v", sentinel, err)
+	}
+	if _, err := os.Stat(filepath.Join(dir, DEFAULT)); err != nil {
+		t.Fatalf("default db folder missing: %v", err)
+	}
+	ctx := context.Background()
+	if err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/a/b"}); err != nil {
+		t.Fatalf("default db unusable after bucket events: %v", err)
+	}
+}
+
+func TestUnavailableDatabaseFailsListAndDelete(t *testing.T) {
+	dir := t.TempDir()
+	store := &LevelDB3Store{}
+	if err := store.initialize(dir); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := store.InsertEntry(ctx, &filer.Entry{FullPath: "/dir/file"}); err != nil {
+		t.Fatal(err)
+	}
+	store.dbs[DEFAULT].Close()
+
+	listed := 0
+	_, err := store.ListDirectoryEntries(ctx, "/dir", "", true, 10, func(*filer.Entry) (bool, error) {
+		listed++
+		return true, nil
+	})
+	if err == nil || listed != 0 {
+		t.Fatalf("list on a closed database: %d entries, err %v", listed, err)
+	}
+	if err := store.DeleteFolderChildren(ctx, "/dir"); err == nil {
+		t.Fatal("delete children on a closed database succeeded")
+	}
+}
+
+// leveldb3 keeps each bucket in a database of its own and drops it whole when
+// the bucket is deleted. A non-recursive delete of a bucket that still holds
+// objects must be refused all the same, as on the other stores, and leave the
+// objects where they are.
+func TestNonRecursiveDeleteOfNonEmptyBucketIsRefused(t *testing.T) {
+	testFiler := filer.NewFiler(pb.ServerDiscovery{}, nil, "", "", "", "", "", 255, nil)
+	testFiler.DirBucketsPath = "/buckets"
+	store := &LevelDB3Store{}
+	store.initialize(t.TempDir())
+	testFiler.SetStore(store)
+	ctx := context.Background()
+
+	object := util.FullPath("/buckets/photos/2026/cat.jpg")
+	if err := testFiler.CreateEntry(ctx, &filer.Entry{FullPath: object, Attr: filer.Attr{Mode: 0644}}, nil, false, false, nil, false, testFiler.MaxFilenameLength); err != nil {
+		t.Fatalf("create %s: %v", object, err)
+	}
+
+	err := testFiler.DeleteEntryMetaAndData(ctx, "/buckets/photos", false, false, true, false, nil, time.Time{})
+	if !errors.Is(err, filer.ErrNonEmptyFolder) {
+		t.Fatalf("non-recursive delete of a non-empty bucket = %v, want ErrNonEmptyFolder", err)
+	}
+	if _, err := testFiler.FindEntry(ctx, object); err != nil {
+		t.Fatalf("%s after the refused delete: %v", object, err)
 	}
 }

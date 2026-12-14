@@ -50,7 +50,7 @@ func TestRepairNeedleRPCSafety(t *testing.T) {
 				require.NoError(t, err)
 			}
 			if tc.name == "denied" {
-				vs.guard = security.NewGuard([]string{"192.0.2.1"}, "", 0, "", 0)
+				vs.guard = security.NewGuard([]string{"192.0.2.1"}, "", 0, "", 0, "", "")
 			}
 			target := vs.store.GetVolume(7)
 			before, err := os.ReadFile(target.DataFileName() + ".dat")

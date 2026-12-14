@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -51,6 +52,7 @@ type Topology struct {
 	volumeSizeLimit          uint64
 	replicationAsMin         bool
 	maxWritableVolumes       int
+	degradedGrown            atomic.Bool // set once a volume was grown degraded, see volume_growth_degraded.go
 	vacuumDisabledByOperator atomic.Bool // true when operator manually disables vacuum
 	vacuumDisabledByPlugin   atomic.Bool // true when disabled by the vacuum plugin monitor
 	adminServerConnectedFunc func() bool // optional callback to check admin server presence
@@ -73,6 +75,7 @@ type Topology struct {
 
 	topologyId     string
 	topologyIdLock sync.RWMutex
+	startedAt      atomic.Int64
 
 	lastLeaderChangeTime     time.Time
 	hadVolumesAtLeaderChange bool
@@ -91,6 +94,7 @@ type Topology struct {
 	lastPersistedMaxVolumeId  atomic.Uint32
 	lastPersistedTopologyId   atomic.Value
 	lastPersistedGrowthFrozen atomic.Bool
+	lastPersistedStartedAt    atomic.Int64
 
 	// growthFrozenState packs the freeze flag and its generation into one
 	// value: 0 = unfrozen, -1 = frozen without a recorded instant (entries
@@ -158,6 +162,19 @@ type Topology struct {
 	// (VolumeMarkReadonly/VolumeMarkWritable). nil keeps quarantine at the
 	// layout level only.
 	QuarantineVolumeFn func(dn *DataNode, vid needle.VolumeId, readOnly bool) error
+
+	// fileIdCeiling is the end of the file ids recorded through raft as
+	// handed out, and ownFileIdCeiling the one this master recorded last,
+	// under fileIdCeilingBy: another master can record the same value.
+	// othersFileIdCeiling is the highest one recorded by other masters.
+	fileIdCeiling       atomic.Uint64
+	ownFileIdCeiling    atomic.Uint64
+	othersFileIdCeiling atomic.Uint64
+	fileIdCeilingBy     string
+	fileIdCeilingLock   sync.Mutex
+	// fileKeyReporters are the volume servers that reported to this master
+	// since the leader last changed
+	fileKeyReporters sync.Map
 }
 
 type quarantinedVolume struct {
@@ -352,6 +369,7 @@ func NewTopology(id string, seq sequence.Sequencer, volumeSizeLimit uint64, puls
 	t.replicationAsMin = replicationAsMin
 
 	t.Sequence = seq
+	t.fileIdCeilingBy = strconv.FormatUint(rand.Uint64(), 36)
 
 	t.chanFullVolumes = make(chan storage.VolumeInfo)
 	t.chanCrowdedVolumes = make(chan storage.VolumeInfo)
@@ -467,11 +485,25 @@ func (t *Topology) IsChildLocked() (bool, error) {
 // does not retroactively flip into "warming up" state — there is no prior
 // topology to wait for on a bootstrap.
 func (t *Topology) SetLastLeaderChangeTime(ts time.Time) {
+	t.dropOwnFileIdCeiling()
 	hadVolumes := t.GetMaxVolumeId() > 0
 	t.lastLeaderChangeTimeLock.Lock()
 	defer t.lastLeaderChangeTimeLock.Unlock()
 	t.lastLeaderChangeTime = ts
 	t.hadVolumesAtLeaderChange = hadVolumes
+}
+
+// dropOwnFileIdCeiling gives up the ceiling this master recorded last: a master
+// that records nothing may have led since and handed ids out below it. The next
+// assignment records a new ceiling, past every one recorded so far, and the
+// servers' next reports count as their first. It runs in the raft leader change
+// callback, so it takes no lock a raft command is held under.
+func (t *Topology) dropOwnFileIdCeiling() {
+	if ceiling := t.fileIdCeiling.Load(); ceiling > 0 {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	t.ownFileIdCeiling.Store(0)
+	t.fileKeyReporters.Clear()
 }
 
 // GetLastLeaderChangeTime returns the time of the most recent leader transition.
@@ -707,11 +739,20 @@ const DefaultNeedleSizeEstimate uint64 = 1024 * 1024 // 1 MB
 func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption, volumeLayout *VolumeLayout, expectedDataSize uint64) (fileId string, count uint64, volumeLocationList *VolumeLocationList, shouldGrow bool, err error) {
 	var vid needle.VolumeId
 	vid, count, volumeLocationList, shouldGrow, err = volumeLayout.PickForWrite(requestedCount, option)
+	// Its volumes are about to be deleted: a write placed there is lost, and a
+	// grow queued for it would recreate the collection after the delete.
+	if c, found := t.FindCollection(option.Collection); found && c.isDeleting() {
+		return "", 0, nil, false, fmt.Errorf("collection %q is being deleted", option.Collection)
+	}
 	if err != nil {
 		return "", 0, nil, shouldGrow, fmt.Errorf("failed to find writable volumes for collection:%s replication:%s ttl:%s error: %v", option.Collection, option.ReplicaPlacement.String(), option.Ttl.String(), err)
 	}
 	if volumeLocationList == nil || volumeLocationList.Length() == 0 {
 		return "", 0, nil, shouldGrow, fmt.Errorf("%s available for collection:%s replication:%s ttl:%s", NoWritableVolumes, option.Collection, option.ReplicaPlacement.String(), option.Ttl.String())
+	}
+	nextFileId, err := t.nextFileId(requestedCount)
+	if err != nil {
+		return "", 0, nil, shouldGrow, fmt.Errorf("record file ids as handed out: %w", err)
 	}
 	// Track estimated assigned bytes to spread load between heartbeats. A flat
 	// fallback overcharges a small-file workload enough to mark near-empty
@@ -728,9 +769,140 @@ func (t *Topology) PickForWrite(requestedCount uint64, option *VolumeGrowOption,
 	if volumeLayout.RecordAssign(vid, int64(pendingBytes)) {
 		volumeLayout.AdjustActiveVolumeCountForFull(vid)
 	}
-	nextFileId := t.Sequence.NextFileId(requestedCount)
 	fileId = needle.NewFileId(vid, nextFileId, rand.Uint32()).String()
 	return fileId, count, volumeLocationList, shouldGrow, nil
+}
+
+// fileIdCeilingStep is how many file ids are recorded as handed out at a time,
+// and so the most a change of master leaves unused.
+const fileIdCeilingStep = 1 << 20
+
+// nextFileId returns the first of count file ids to hand out.
+//
+// The sequence lives in memory, and a master that takes over learns from the
+// volume servers only the largest needle id written. The ids of uploads that
+// have not landed are above it: counting on from there hands them out a second
+// time, to an upload that then shares a needle id with another. So a master
+// records through raft how far it may hand ids out before it does, and every
+// master moves its sequence past what another one recorded.
+//
+// An id is handed out only when it was drawn under a ceiling this master
+// recorded itself and still holds after the draw. Recording one applies
+// whatever the masters before it recorded first, so an id drawn after that is
+// past all of theirs; one drawn before is not, nor one drawn before a leader
+// change gave the ceiling up, and is dropped.
+func (t *Topology) nextFileId(count uint64) (uint64, error) {
+	if _, counted := t.Sequence.(*sequence.MemorySequencer); !counted {
+		// ids made from the clock are not handed out twice
+		return t.Sequence.NextFileId(count), nil
+	}
+	if count > math.MaxUint32 {
+		return 0, fmt.Errorf("cannot hand out %d file ids at once", count)
+	}
+	for {
+		ceiling, own := t.fileIdCeiling.Load(), t.ownFileIdCeiling.Load()
+		id := t.Sequence.NextFileId(count)
+		if id > math.MaxUint64-2*count-fileIdCeilingStep {
+			return 0, fmt.Errorf("file ids are used up at %d", id)
+		}
+		if own != 0 && own == ceiling && id+count <= ceiling && t.ownFileIdCeiling.Load() == own {
+			return id, nil
+		}
+		// past the dropped draw and the next one, however large count is
+		if err := t.recordFileIdCeiling(ceiling, id+2*count+fileIdCeilingStep); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// recordFileIdCeiling records through raft that the file ids below ceiling may
+// be in use, unless the recorded ceiling is no longer the one the caller saw:
+// another assignment or another master moved it meanwhile, and the caller
+// draws again to see where it stands.
+func (t *Topology) recordFileIdCeiling(seen, ceiling uint64) error {
+	t.fileIdCeilingLock.Lock()
+	defer t.fileIdCeilingLock.Unlock()
+	if t.fileIdCeiling.Load() != seen {
+		return nil
+	}
+
+	command := NewMaxVolumeIdCommand(t.GetMaxVolumeId(), t.GetTopologyId())
+	command.FileIdCeiling = ceiling
+	command.FileIdCeilingBy = t.fileIdCeilingBy
+	t.ownFileIdCeiling.Store(ceiling)
+
+	t.RaftServerAccessLock.RLock()
+	defer t.RaftServerAccessLock.RUnlock()
+	var err error
+	if t.RaftServer != nil {
+		_, err = t.RaftServer.Do(command)
+	} else if t.HashicorpRaft != nil {
+		var b []byte
+		if b, err = json.Marshal(command); err == nil {
+			err = t.HashicorpRaft.Apply(b, time.Second).Error()
+		}
+	}
+	if err != nil {
+		t.ownFileIdCeiling.Store(0)
+		return err
+	}
+	t.RaiseFileIdCeiling(ceiling, t.fileIdCeilingBy)
+	return nil
+}
+
+// RaiseFileIdCeiling applies a ceiling recorded through raft: no master hands
+// out a file id at or past it without recording a higher one first. A master
+// that did not record it itself, or did before it restarted, moves its
+// sequence up to it, which is where it goes on from when it takes over.
+func (t *Topology) RaiseFileIdCeiling(ceiling uint64, by string) {
+	if ceiling == 0 {
+		return
+	}
+	others := by == "" || by != t.fileIdCeilingBy
+	// before the ceiling is published, so no draw under it comes from below
+	if others || t.ownFileIdCeiling.Load() != ceiling {
+		t.Sequence.SetMax(ceiling - 1)
+	}
+	if others {
+		raiseFileIdCeiling(&t.othersFileIdCeiling, ceiling)
+	}
+	raiseFileIdCeiling(&t.fileIdCeiling, ceiling)
+}
+
+func raiseFileIdCeiling(v *atomic.Uint64, ceiling uint64) {
+	for {
+		recorded := v.Load()
+		if ceiling <= recorded || v.CompareAndSwap(recorded, ceiling) {
+			return
+		}
+	}
+}
+
+// unrecordedFileIdMargin is how far past a reported needle id the sequence
+// goes on when the id shows that file ids were handed out without a record.
+const unrecordedFileIdMargin = 1 << 24
+
+// ReportMaxFileKey takes the largest needle id a volume server holds. One at
+// or past the recorded ceiling was handed out by a master that kept no record,
+// as the masters did before the ceiling existed, and so may others above it
+// that have not landed: the sequence goes on a margin past it. On a server's
+// first report since the leader changed, only the ceilings other masters
+// recorded count: the one this master recorded since may already have passed
+// ids that a master in between, or before it took over, handed out.
+func (t *Topology) ReportMaxFileKey(reporter string, key uint64) {
+	ceiling := t.fileIdCeiling.Load()
+	if _, known := t.fileKeyReporters.LoadOrStore(reporter, struct{}{}); !known {
+		ceiling = t.othersFileIdCeiling.Load()
+	}
+	if key > 0 && key >= ceiling && key < math.MaxUint64-unrecordedFileIdMargin {
+		key += unrecordedFileIdMargin
+	}
+	t.Sequence.SetMax(key)
+}
+
+// FileIdCeiling returns the end of the file ids recorded as handed out.
+func (t *Topology) FileIdCeiling() uint64 {
+	return t.fileIdCeiling.Load()
 }
 
 func (t *Topology) GetVolumeLayout(collectionName string, rp *super_block.ReplicaPlacement, ttl *needle.TTL, diskType types.DiskType) *VolumeLayout {
@@ -813,11 +985,13 @@ func (t *Topology) ListCollections(includeNormalVolumes, includeEcVolumes bool) 
 	found := make(map[string]bool)
 
 	if includeNormalVolumes {
-		t.collectionMap.RLock()
 		for _, c := range t.collectionMap.Items() {
-			found[c.(*Collection).Name] = true
+			// A grow request publishes its collection before its first volume
+			// registers, and one that fails leaves it empty.
+			if len(c.(*Collection).GetAllVolumeLayouts()) > 0 {
+				found[c.(*Collection).Name] = true
+			}
 		}
-		t.collectionMap.RUnlock()
 	}
 
 	if includeEcVolumes {
@@ -872,7 +1046,7 @@ func (t *Topology) DeleteLayout(collectionName string, rp *super_block.ReplicaPl
 	}
 	collection.DeleteVolumeLayout(rp, ttl, diskType)
 	if len(collection.storageType2VolumeLayout.Items()) == 0 {
-		t.DeleteCollection(collectionName)
+		t.deleteEmptyCollection(collection)
 	}
 }
 
@@ -1086,10 +1260,7 @@ func volumeLayoutKey(collection string, rp *super_block.ReplicaPlacement, ttl *n
 }
 
 func ttlEqual(a, b *needle.TTL) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	return a.ToUint32() == b.ToUint32()
+	return a.String() == b.String()
 }
 
 // findDuplicateVolumeLayouts reports every layout that already holds v.Id on
@@ -1319,6 +1490,21 @@ func (t *Topology) ListDCAndRacks() (dcs map[NodeId][]NodeId) {
 	return dcs
 }
 
+func (t *Topology) DefaultPlacementStandsOut(dcName, rackName string) bool {
+	if dcName != DefaultDataCenter && rackName != DefaultRack {
+		return false
+	}
+	dcRacks := make(map[string][]string)
+	for dc, racks := range t.ListDCAndRacks() {
+		names := make([]string, 0, len(racks))
+		for _, r := range racks {
+			names = append(names, string(r))
+		}
+		dcRacks[string(dc)] = names
+	}
+	return DefaultPlacementStandsOut(dcName, rackName, dcRacks)
+}
+
 func (t *Topology) SyncDataNodeRegistration(volumes []*master_pb.VolumeInformationMessage, dn *DataNode) (newVolumes, deletedVolumes, changedVolumes []storage.VolumeInfo) {
 	// convert into in memory struct storage.VolumeInfo
 	volumeInfos := make([]storage.VolumeInfo, 0, len(volumes))
@@ -1543,17 +1729,21 @@ func (t *Topology) EnableVacuum() {
 }
 
 // DisableVacuumByPlugin is called by the admin server's vacuum monitor
-// when a vacuum plugin worker connects. Only sets the plugin flag.
+// while a vacuum plugin worker is connected. Only sets the plugin flag.
+// The monitor repeats the call on every poll, so only a change is logged.
 func (t *Topology) DisableVacuumByPlugin() {
-	glog.V(0).Infof("DisableVacuum (by plugin worker)")
-	t.vacuumDisabledByPlugin.Store(true)
+	if !t.vacuumDisabledByPlugin.Swap(true) {
+		glog.V(0).Infof("DisableVacuum (by plugin worker)")
+	}
 }
 
 // EnableVacuumByPlugin is called by the admin server's vacuum monitor
-// when a vacuum plugin worker disconnects. Only clears the plugin flag.
+// while no vacuum plugin worker is connected. Only clears the plugin flag.
+// The monitor repeats the call on every poll, so only a change is logged.
 func (t *Topology) EnableVacuumByPlugin() {
-	glog.V(0).Infof("EnableVacuum (by plugin worker)")
-	t.vacuumDisabledByPlugin.Store(false)
+	if t.vacuumDisabledByPlugin.Swap(false) {
+		glog.V(0).Infof("EnableVacuum (by plugin worker)")
+	}
 }
 
 // IsVacuumDisabledByPlugin returns whether the plugin monitor has disabled vacuum.
@@ -1586,6 +1776,21 @@ func (t *Topology) SetTopologyId(topologyId string) {
 	if t.topologyId != topologyId {
 		glog.Fatalf("Split-brain detected! Current TopologyId is %s, but received %s. Stopping to prevent data corruption.", t.topologyId, topologyId)
 	}
+}
+
+// GetStartedAt returns when the cluster started, in unix seconds, or 0 if not
+// recorded yet.
+func (t *Topology) GetStartedAt() int64 {
+	return t.startedAt.Load()
+}
+
+// SetStartedAt records when the cluster started. Zero is ignored; otherwise
+// the latest value applied wins, so every master follows the raft log.
+func (t *Topology) SetStartedAt(startedAt int64) {
+	if startedAt <= 0 || t.startedAt.Swap(startedAt) == startedAt {
+		return
+	}
+	glog.V(0).Infof("cluster StartedAt: %s", time.Unix(startedAt, 0).UTC().Format(time.RFC3339))
 }
 
 func (t *Topology) SetGrowthFreezeConfig(freezeOnMismatch bool, recoveryWait time.Duration) {
@@ -1840,8 +2045,8 @@ func (t *Topology) SetTopologyInitPending(pending bool) {
 // ReleaseAllocationOnFirstReport opts the topology into lifting the post-mint
 // allocation hold once one full volume-server inventory has been applied, and
 // pins the admitted volume-server reporter: the early release is only sound
-// when a single embedded server (weed mini) can carry prior cluster state, so
-// every other reporter must be refused rather than silently trusted.
+// when a single embedded server can carry prior cluster state, so every other
+// reporter must be refused rather than silently trusted.
 func (t *Topology) ReleaseAllocationOnFirstReport(onlyReporter ...string) {
 	if len(onlyReporter) > 0 {
 		t.singleReporter.Store(onlyReporter[0])
@@ -1996,6 +2201,8 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 		t.lastPersistedGrowthFrozen.Store(*cmd.GrowthFrozen)
 		t.SetGrowthFrozen(*cmd.GrowthFrozen, cmd.GrowthFrozenAt, 0)
 	}
+	t.lastPersistedStartedAt.Store(cmd.StartedAt)
+	t.SetStartedAt(cmd.StartedAt)
 }
 
 // PersistMaxVolumeId writes the bound to the mirror file. Called by the
@@ -2004,21 +2211,27 @@ func (t *Topology) SetMaxVolumeIdFile(file string) {
 func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	topoId := t.GetTopologyId()
 	frozen, frozenAt := t.GrowthFreezeState()
+	startedAt := t.GetStartedAt()
 	mirrored := func() bool {
-		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen
+		return t.lastPersistedMaxVolumeId.Load() >= uint32(vid) && t.lastPersistedTopologyId.Load() == topoId && t.lastPersistedGrowthFrozen.Load() == frozen && t.lastPersistedStartedAt.Load() == startedAt
 	}
 	if mirrored() {
 		return nil
 	}
 	t.maxVolumeIdFileLock.Lock()
 	defer t.maxVolumeIdFileLock.Unlock()
+	startedAt = t.GetStartedAt()
 	if mirrored() {
 		return nil
+	}
+	if persisted := needle.VolumeId(t.lastPersistedMaxVolumeId.Load()); persisted > vid {
+		vid = persisted
 	}
 	if t.maxVolumeIdFile == "" {
 		t.lastPersistedMaxVolumeId.Store(uint32(vid))
 		t.lastPersistedTopologyId.Store(topoId)
 		t.lastPersistedGrowthFrozen.Store(frozen)
+		t.lastPersistedStartedAt.Store(startedAt)
 		return nil
 	}
 	cmd := NewMaxVolumeIdCommand(vid, topoId)
@@ -2026,6 +2239,7 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	if frozen {
 		cmd.GrowthFrozenAt = frozenAt
 	}
+	cmd.StartedAt = startedAt
 	b, err := json.Marshal(cmd)
 	if err != nil {
 		return err
@@ -2055,5 +2269,6 @@ func (t *Topology) PersistMaxVolumeId(vid needle.VolumeId) error {
 	t.lastPersistedMaxVolumeId.Store(uint32(vid))
 	t.lastPersistedTopologyId.Store(topoId)
 	t.lastPersistedGrowthFrozen.Store(frozen)
+	t.lastPersistedStartedAt.Store(startedAt)
 	return nil
 }

@@ -4,13 +4,16 @@ import (
 	"archive/zip"
 	"bytes"
 	"encoding/json"
+	"errors"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
@@ -168,6 +171,28 @@ func TestExtractZipArchiveKeep(t *testing.T) {
 	}
 }
 
+func TestExtractZipArchiveKeepSkipsParentName(t *testing.T) {
+	fs, f := newExtractTestServer(t)
+	zipBytes := buildTestZip(t, map[string]string{"x.txt": "data"}, nil, nil)
+
+	var body bytes.Buffer
+	mw := multipartWriter(t, &body, "..", zipBytes)
+	r := httptest.NewRequest(http.MethodPost, "/a/b/?extract=zip&extract.keep=true", &body)
+	r.Header.Set("Content-Type", mw)
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, r, int64(body.Len()))
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body: %s", w.Code, w.Body.String())
+	}
+	if _, err := f.FindEntry(r.Context(), util.FullPath("/a/b/..")); err == nil {
+		t.Fatal("archive kept under a parent-directory name")
+	}
+	if _, err := f.FindEntry(r.Context(), util.FullPath("/a/b/x.txt")); err != nil {
+		t.Fatalf("member missing: %v", err)
+	}
+}
+
 func TestExtractZipArchiveNotAZip(t *testing.T) {
 	fs, _ := newExtractTestServer(t)
 	r := httptest.NewRequest(http.MethodPut, "/dst/notzip.bin?extract=zip", bytes.NewReader([]byte("not a zip")))
@@ -231,6 +256,28 @@ func TestExtractZipArchiveRawPost(t *testing.T) {
 	}
 }
 
+func TestExtractZipArchiveCleansDotSegments(t *testing.T) {
+	fs, f := newExtractTestServer(t)
+	zipBytes := buildTestZip(t, map[string]string{"raw.txt": "raw"}, nil, nil)
+
+	// A percent-encoded ".." survives path cleaning in front of the mux, so the
+	// handler sees it decoded and must land members under the cleaned root.
+	r := httptest.NewRequest(http.MethodPost, "/other/%2e%2e/dst/?extract=zip", bytes.NewReader(zipBytes))
+	r.Header.Set("Content-Type", "application/zip")
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, r, int64(len(zipBytes)))
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body: %s", w.Code, w.Body.String())
+	}
+	if _, err := f.FindEntry(r.Context(), util.FullPath("/dst/raw.txt")); err != nil {
+		t.Fatalf("member missing under the cleaned root: %v", err)
+	}
+	if _, err := f.FindEntry(r.Context(), util.FullPath("/other/../dst/raw.txt")); err == nil {
+		t.Fatal("member written under the raw root")
+	}
+}
+
 func TestExtractZipArchiveMultipartPost(t *testing.T) {
 	fs, f := newExtractTestServer(t)
 	zipBytes := buildTestZip(t, map[string]string{"img/1.png": "png-bytes"}, nil, nil)
@@ -271,4 +318,36 @@ func multipartWriter(t *testing.T, buf *bytes.Buffer, fileName string, data []by
 		t.Fatalf("close multipart: %v", err)
 	}
 	return mw.FormDataContentType()
+}
+
+// A member kept inline under /etc/ is held in memory whole, so it gets the
+// same bound as an upload saved inside the entry.
+func TestExtractZipArchiveInlineMemberIsBounded(t *testing.T) {
+	fs, f := newExtractTestServer(t)
+	zipBytes := buildTestZip(t, map[string]string{
+		"big.json":   strings.Repeat("z", saveInsideMaxBytes+1),
+		"small.json": "{}",
+	}, nil, nil)
+
+	r := httptest.NewRequest(http.MethodPut, "/etc/pack.zip?extract=zip", bytes.NewReader(zipBytes))
+	w := httptest.NewRecorder()
+	fs.PostHandler(w, r, int64(len(zipBytes)))
+
+	if w.Code != http.StatusCreated {
+		t.Fatalf("status = %d, body: %s", w.Code, w.Body.String())
+	}
+	var result FilerExtractResult
+	if err := json.Unmarshal(w.Body.Bytes(), &result); err != nil {
+		t.Fatalf("decode result: %v", err)
+	}
+	if len(result.Errors) != 1 || !strings.Contains(result.Errors[0], "big.json") {
+		t.Fatalf("member errors = %v, want big.json refused", result.Errors)
+	}
+	if _, err := f.FindEntry(r.Context(), "/etc/big.json"); !errors.Is(err, filer_pb.ErrNotFound) {
+		t.Fatalf("oversized member stored: %v", err)
+	}
+	small, err := f.FindEntry(r.Context(), "/etc/small.json")
+	if err != nil || string(small.Content) != "{}" || len(small.GetChunks()) != 0 {
+		t.Fatalf("small member: %v, want inline {}", err)
+	}
 }

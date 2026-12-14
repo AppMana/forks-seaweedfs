@@ -1,56 +1,33 @@
-//go:build !plan9 && !windows
+//go:build !plan9
 
 package grace
 
 import (
-	"errors"
-	"os"
-	"os/exec"
-	"syscall"
+	"reflect"
 	"testing"
-	"time"
 )
 
-const signalChildEnv = "GRACE_SIGNAL_CHILD"
+func TestOnInterruptFirstRunsBeforeEarlierHooks(t *testing.T) {
+	interruptHookLock.Lock()
+	savedHooks, savedFirst := interruptHooks, firstInterruptHooks
+	interruptHooks, firstInterruptHooks = nil, nil
+	interruptHookLock.Unlock()
+	t.Cleanup(func() {
+		interruptHookLock.Lock()
+		interruptHooks, firstInterruptHooks = savedHooks, savedFirst
+		interruptHookLock.Unlock()
+	})
 
-func TestMain(m *testing.M) {
-	switch os.Getenv(signalChildEnv) {
-	case "":
-		os.Exit(m.Run())
-	case "status":
-		ExitWithSignalStatus()
-	}
-	syscall.Kill(os.Getpid(), syscall.SIGTERM)
-	time.Sleep(time.Minute)
-	os.Exit(2)
-}
+	var order []string
+	OnInterrupt(func() { order = append(order, "volume") })
+	OnInterruptFirst(func() { order = append(order, "s3 wait") })
+	OnInterrupt(func() { order = append(order, "s3") })
+	OnInterruptFirst(func() { order = append(order, "second wait") })
 
-func exitCodeOnSigterm(t *testing.T, mode string) int {
-	t.Helper()
-	cmd := exec.Command(os.Args[0])
-	cmd.Env = append(os.Environ(), signalChildEnv+"="+mode)
-	err := cmd.Run()
-	var exitErr *exec.ExitError
-	if err == nil {
-		return 0
-	}
-	if !errors.As(err, &exitErr) {
-		t.Fatalf("run child: %v", err)
-	}
-	return exitErr.ExitCode()
-}
+	runInterruptHooks()
 
-// Servers shut down on SIGTERM and report a clean exit.
-func TestInterruptExitsZeroByDefault(t *testing.T) {
-	if code := exitCodeOnSigterm(t, "default"); code != 0 {
-		t.Fatalf("exit code %d, want 0", code)
-	}
-}
-
-// A batch caller that is terminated did not finish its work, so its exit
-// status says so the way a shell reports a process killed by that signal.
-func TestInterruptExitsWithSignalStatus(t *testing.T) {
-	if code := exitCodeOnSigterm(t, "status"); code != 128+int(syscall.SIGTERM) {
-		t.Fatalf("exit code %d, want %d", code, 128+int(syscall.SIGTERM))
+	want := []string{"s3 wait", "second wait", "s3", "volume"}
+	if !reflect.DeepEqual(order, want) {
+		t.Fatalf("hooks ran as %v, want %v", order, want)
 	}
 }

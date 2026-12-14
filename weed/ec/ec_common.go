@@ -2,6 +2,7 @@ package ec
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"slices"
@@ -23,7 +24,6 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/storage/super_block"
 	"github.com/seaweedfs/seaweedfs/weed/storage/types"
 	"github.com/seaweedfs/seaweedfs/weed/topology/balancer"
-	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -312,7 +312,7 @@ func OneServerCopyAndMountEcShardsFromSource(grpcDialOption grpc.DialOption,
 	fmt.Printf("allocate %d.%v %s => %s\n", volumeId, shardIdsToCopy, existingLocation, targetServer.Info.Id)
 
 	targetAddress := pb.NewServerAddressFromDataNode(targetServer.Info)
-	err = volume_move.NewMover(grpcDialOption).CopyAndMountEcShards(context.Background(), volumeId, collection, shardIdsToCopy, existingLocation, targetAddress, destDiskId, 0, os.Stdout)
+	err = volume_move.NewMover(grpcDialOption).CopyAndMountEcShards(context.Background(), volumeId, collection, shardIdsToCopy, existingLocation, targetAddress, destDiskId, "", 0, os.Stdout)
 	if err != nil {
 		return
 	}
@@ -358,7 +358,7 @@ func CountShards(ecShardInfos []*master_pb.VolumeEcShardInformationMessage) (cou
 }
 
 func CountFreeShardSlots(dn *master_pb.DataNodeInfo, diskType types.DiskType) (count int) {
-	if dn.DiskInfos == nil {
+	if dn.DiskInfos == nil || dn.GetMaintenance() {
 		return 0
 	}
 	diskInfo := dn.DiskInfos[string(diskType)]
@@ -488,11 +488,10 @@ var ErrFullTeardownNotAcked = erasure_coding.ErrFullTeardownNotAcked
 
 // PingVolumeServer probes node liveness with an empty-target Ping, which is never
 // maintenance-gated, and returns the raw Ping error (nil on success). It lets the
-// orphan sweep disambiguate a delete codes.Unavailable: a Rust volume server in
-// maintenance mode fails the maintenance-gated delete with Unavailable yet answers
-// Ping, whereas a genuinely-down node fails Ping with a transport Unavailable too.
-// A Go server returns Unknown for maintenance, which IsNodeUnreachable already
-// treats as fatal. The caller classifies the result with ClassifyNodeLiveness:
+// orphan sweep disambiguate a delete codes.Unavailable: a server that refuses the
+// delete with Unavailable yet answers Ping is up, whereas a genuinely-down node
+// fails Ping with a transport Unavailable too. A server in maintenance mode
+// returns Unknown, which IsNodeUnreachable already treats as fatal. The caller classifies the result with ClassifyNodeLiveness:
 // only a Ping that itself transport-failed (codes.Unavailable) confirms the node
 // is down; a nil error (reachable) or any other Ping error (inconclusive — e.g. a
 // pre-Ping server returning Unimplemented, which means the node is up) is fatal.
@@ -521,8 +520,8 @@ func IsNodeUnreachable(err error) bool {
 type NodeLiveness int
 
 const (
-	// NodeUp: Ping succeeded — the node is reachable (e.g. a Rust volume server
-	// in maintenance mode that fails the delete but answers Ping).
+	// NodeUp: Ping succeeded — the node is reachable (e.g. a server that refuses
+	// the delete but answers Ping).
 	NodeUp NodeLiveness = iota
 	// NodeDown: Ping itself transport-failed with codes.Unavailable — the node is
 	// confirmed unreachable. The only state the orphan sweep may skip.
@@ -1175,7 +1174,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 	for _, en := range ecNodes {
 		rackKey := string(en.DC) + ":" + string(en.Rack)
 		node := topo.AddNode(en.Info.Id, string(en.DC), rackKey, en.FreeEcSlot)
-		if noReceiveTargets[en.Info.Id] {
+		if noReceiveTargets[en.Info.Id] || en.Info.GetMaintenance() {
 			node.SetNoReceive()
 		}
 		// Group by physical machine (host) so shards spread across machines, not just
@@ -1207,6 +1206,7 @@ func toBalancerTopology(ecNodes []*EcNode, collections []string, diskType types.
 				}
 				selected[eci.Id] = true
 				node.AddShards(eci.Id, eci.Collection, eci.DiskId, erasure_coding.ShardBits(eci.EcIndexBits))
+				node.SetEncodeTs(eci.Id, eci.Collection, eci.DiskId, eci.EncodeTsNs)
 				if d, p := ecbalancer.VolumeShardRatio(eci); d > 0 || p > 0 {
 					volRatios[volRatioKey{eci.Collection, eci.Id}] = [2]int{d, p}
 				}
@@ -1258,30 +1258,100 @@ func (ecb *ecBalancer) executePhase(byID map[string]*EcNode, moves []ecbalancer.
 		}
 		return nil
 	}
-	// Apply mode: parallelize across volumes, but run one volume's moves within a
-	// phase sequentially. Concurrent moves of the same volume to a node can race
-	// on its shared .ecx/.ecj/.vif sidecar files.
+	return runMovesSpreadingTargets(ecb.maxParallelization, moves, func(m ecbalancer.Move) error {
+		return ecb.executeMove(byID, m)
+	})
+}
+
+// runMovesSpreadingTargets runs up to maxParallelization moves at once, never
+// two of the same volume: concurrent moves of one volume to a node can race on
+// its shared .ecx/.ecj/.vif sidecar files. A move waits for the earlier moves of
+// its volume that carry the same shard or leave its target node: the planner
+// counts the slot such a move frees as room for the later one, and the receiver
+// may refuse a shard it has no slot for. Otherwise a free worker takes, among the
+// volumes not already moving, the pending move whose target node receives the
+// fewest moves right now.
+//
+// The planner gives every volume the same target order (each fresh volume's
+// shard k goes to the same node), so running each volume's moves in plan order
+// sends all concurrent copies to one node while the others sit idle.
+//
+// Like util.ExecuteParallelTaskGroups, a failed move stops the rest of its
+// volume and the other volumes go on; the errors are joined.
+func runMovesSpreadingTargets(maxParallelization int, moves []ecbalancer.Move, run func(ecbalancer.Move) error) error {
+	if maxParallelization < 1 {
+		maxParallelization = 1
+	}
 	var order []uint32
-	byVol := make(map[uint32][]ecbalancer.Move)
+	pending := make(map[uint32][]ecbalancer.Move)
 	for _, m := range moves {
-		if _, ok := byVol[m.VolumeID]; !ok {
+		if _, ok := pending[m.VolumeID]; !ok {
 			order = append(order, m.VolumeID)
 		}
-		byVol[m.VolumeID] = append(byVol[m.VolumeID], m)
+		pending[m.VolumeID] = append(pending[m.VolumeID], m)
 	}
-	taskGroups := make([][]util.ErrorWaitGroupTask, 0, len(order))
-	for _, vid := range order {
-		movesForVolume := byVol[vid]
-		taskGroup := make([]util.ErrorWaitGroupTask, 0, len(movesForVolume))
-		for _, move := range movesForVolume {
-			move := move
-			taskGroup = append(taskGroup, func() error {
-				return ecb.executeMove(byID, move)
-			})
+
+	type result struct {
+		move ecbalancer.Move
+		err  error
+	}
+	results := make(chan result)
+	moving := make(map[uint32]bool)
+	receiving := make(map[string]int)
+	running := 0
+	var errs []error
+	for {
+		for running < maxParallelization {
+			vid, at, ok := pickSpreadMove(order, pending, moving, receiving)
+			if !ok {
+				break
+			}
+			m := pending[vid][at]
+			pending[vid] = slices.Delete(pending[vid], at, at+1)
+			moving[vid] = true
+			receiving[m.TargetNode]++
+			running++
+			go func() {
+				results <- result{m, run(m)}
+			}()
 		}
-		taskGroups = append(taskGroups, taskGroup)
+		if running == 0 {
+			return errors.Join(errs...)
+		}
+		r := <-results
+		running--
+		moving[r.move.VolumeID] = false
+		receiving[r.move.TargetNode]--
+		if r.err != nil {
+			errs = append(errs, r.err)
+			delete(pending, r.move.VolumeID)
+		}
 	}
-	return util.ExecuteParallelTaskGroups(ecb.maxParallelization, taskGroups)
+}
+
+// pickSpreadMove returns the volume and index of the next move to start, ties
+// going to plan order.
+func pickSpreadMove(order []uint32, pending map[uint32][]ecbalancer.Move, moving map[uint32]bool, receiving map[string]int) (vid uint32, at int, ok bool) {
+	best := 0
+	for _, v := range order {
+		if moving[v] {
+			continue
+		}
+		for i, m := range pending[v] {
+			if slices.ContainsFunc(pending[v][:i], func(e ecbalancer.Move) bool {
+				return e.ShardID == m.ShardID || e.SourceNode == m.TargetNode
+			}) {
+				continue
+			}
+			if n := receiving[m.TargetNode]; !ok || n < best {
+				vid, at, ok, best = v, i, true, n
+				if n == 0 {
+					return vid, at, ok
+				}
+			}
+		}
+	}
+	return vid, at, ok
 }
 
 // verifyEcShardOnKeepNode confirms the node a dedup move chose to keep actually
@@ -1369,12 +1439,13 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 		return nil
 	}
 	return volume_move.NewMover(ecb.env.GrpcDialOption).MoveEcShards(context.Background(), volume_move.EcShardMove{
-		VolumeId:   vid,
-		Collection: collection,
-		ShardIds:   []erasure_coding.ShardId{shardId},
-		Source:     srcAddr,
-		Target:     dstAddr,
-		TargetDisk: destDiskId,
+		VolumeId:       vid,
+		Collection:     collection,
+		ShardIds:       []erasure_coding.ShardId{shardId},
+		Source:         srcAddr,
+		Target:         dstAddr,
+		TargetDisk:     destDiskId,
+		TargetDiskType: ecb.diskType.String(),
 	}, volume_move.EcMoveOptions{IoBytePerSecond: ecb.ioBytePerSecond, Writer: os.Stdout})
 }
 
@@ -1392,10 +1463,63 @@ func (ecb *ecBalancer) applyShardMoveRPC(src, dst *EcNode, collection string, vi
 // separates generations living on different disks; same-disk mixing is prevented
 // upstream by the pre-encode artifact wipe and the cross-run read guard.
 func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) int {
-	if topologyInfo == nil {
-		return 0
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	return CountExistingEcShardsForVolumes(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key]
+}
+
+// EcVolumeKey names an EC volume by id and collection.
+type EcVolumeKey struct {
+	VolumeId   uint32
+	Collection string
+}
+
+// CountExistingEcShardsForVolumes is CountExistingEcShardsForVolume for many
+// volumes in one topology walk.
+func CountExistingEcShardsForVolumes(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]int {
+	counts := make(map[EcVolumeKey]int, len(volumes))
+	for key, generations := range ecShardGenerations(topologyInfo, volumes) {
+		for _, gen := range generations {
+			if c := gen.bits.Count(); c > counts[key] {
+				counts[key] = c
+			}
+		}
 	}
-	perGeneration := make(map[int64]erasure_coding.ShardBits)
+	return counts
+}
+
+// LargestEcGenerationHolders returns the addresses of the nodes holding shards
+// of the generation CountExistingEcShardsForVolume counts, or nil when no
+// generation is strictly largest and so none can be named the EC volume.
+func LargestEcGenerationHolders(topologyInfo *master_pb.TopologyInfo, volumeID uint32, collection string) []pb.ServerAddress {
+	key := EcVolumeKey{VolumeId: volumeID, Collection: collection}
+	var largest *ecShardGeneration
+	tied := false
+	for _, gen := range ecShardGenerations(topologyInfo, map[EcVolumeKey]struct{}{key: {}})[key] {
+		switch {
+		case largest == nil || gen.bits.Count() > largest.bits.Count():
+			largest, tied = gen, false
+		case gen.bits.Count() == largest.bits.Count():
+			tied = true
+		}
+	}
+	if largest == nil || tied {
+		return nil
+	}
+	return largest.holders
+}
+
+type ecShardGeneration struct {
+	bits    erasure_coding.ShardBits
+	holders []pb.ServerAddress
+}
+
+// ecShardGenerations groups the shards of the given volumes in the topology
+// by encode generation, recording each generation's shard bits and holders.
+func ecShardGenerations(topologyInfo *master_pb.TopologyInfo, volumes map[EcVolumeKey]struct{}) map[EcVolumeKey]map[int64]*ecShardGeneration {
+	if topologyInfo == nil || len(volumes) == 0 {
+		return nil
+	}
+	found := make(map[EcVolumeKey]map[int64]*ecShardGeneration)
 	for _, dc := range topologyInfo.DataCenterInfos {
 		for _, rack := range dc.RackInfos {
 			for _, node := range rack.DataNodeInfos {
@@ -1407,22 +1531,31 @@ func CountExistingEcShardsForVolume(topologyInfo *master_pb.TopologyInfo, volume
 						if ecShardInfo == nil {
 							continue
 						}
-						if ecShardInfo.Id != volumeID || ecShardInfo.Collection != collection {
+						key := EcVolumeKey{VolumeId: ecShardInfo.Id, Collection: ecShardInfo.Collection}
+						if _, want := volumes[key]; !want {
 							continue
 						}
-						perGeneration[ecShardInfo.EncodeTsNs] |= erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
+						perGeneration := found[key]
+						if perGeneration == nil {
+							perGeneration = make(map[int64]*ecShardGeneration)
+							found[key] = perGeneration
+						}
+						gen := perGeneration[ecShardInfo.EncodeTsNs]
+						if gen == nil {
+							gen = &ecShardGeneration{}
+							perGeneration[ecShardInfo.EncodeTsNs] = gen
+						}
+						bits := erasure_coding.ShardBits(ecShardInfo.EcIndexBits)
+						gen.bits |= bits
+						if holder := pb.NewServerAddressFromDataNode(node); bits.Count() > 0 && !slices.Contains(gen.holders, holder) {
+							gen.holders = append(gen.holders, holder)
+						}
 					}
 				}
 			}
 		}
 	}
-	best := 0
-	for _, bits := range perGeneration {
-		if c := bits.Count(); c > best {
-			best = c
-		}
-	}
-	return best
+	return found
 }
 
 // ParseVolumeIdsFlag parses a comma-separated -volumeIds flag value, dropping

@@ -54,6 +54,7 @@ var (
 	ErrSSECustomerKeyMD5Mismatch  = errors.New("customer key MD5 mismatch")
 	ErrSSECustomerKeyMissing      = errors.New("customer key missing")
 	ErrSSECustomerKeyNotNeeded    = errors.New("customer key not needed")
+	ErrSSECNotSupportedFIPS140    = errors.New("SSE-C is not supported under fips140=only")
 )
 
 // SSECustomerKey represents a customer-provided encryption key for SSE-C
@@ -91,10 +92,15 @@ func IsSSECEncrypted(metadata map[string][]byte) bool {
 	return false
 }
 
-// validateAndParseSSECHeaders does the core validation and parsing logic
+// validateAndParseSSECHeaders does the core validation and parsing logic.
+// The key check needs MD5, so SSE-C is refused under fips140=only.
 func validateAndParseSSECHeaders(algorithm, key, keyMD5 string) (*SSECustomerKey, error) {
 	if algorithm == "" && key == "" && keyMD5 == "" {
 		return nil, nil // No SSE-C headers
+	}
+
+	if fips140Enforced() {
+		return nil, ErrSSECNotSupportedFIPS140
 	}
 
 	if algorithm == "" || key == "" || keyMD5 == "" {
@@ -322,17 +328,19 @@ func DetermineSSECCopyStrategy(srcMetadata map[string][]byte, copySourceKey *SSE
 
 // MapSSECErrorToS3Error maps SSE-C custom errors to S3 API error codes
 func MapSSECErrorToS3Error(err error) s3err.ErrorCode {
-	switch err {
-	case ErrInvalidEncryptionAlgorithm:
+	switch {
+	case errors.Is(err, ErrInvalidEncryptionAlgorithm):
 		return s3err.ErrInvalidEncryptionAlgorithm
-	case ErrInvalidEncryptionKey:
+	case errors.Is(err, ErrInvalidEncryptionKey):
 		return s3err.ErrInvalidEncryptionKey
-	case ErrSSECustomerKeyMD5Mismatch:
+	case errors.Is(err, ErrSSECustomerKeyMD5Mismatch):
 		return s3err.ErrSSECustomerKeyMD5Mismatch
-	case ErrSSECustomerKeyMissing:
+	case errors.Is(err, ErrSSECustomerKeyMissing):
 		return s3err.ErrSSECustomerKeyMissing
-	case ErrSSECustomerKeyNotNeeded:
+	case errors.Is(err, ErrSSECustomerKeyNotNeeded):
 		return s3err.ErrSSECustomerKeyNotNeeded
+	case errors.Is(err, ErrSSECNotSupportedFIPS140):
+		return s3err.ErrNotImplemented
 	default:
 		return s3err.ErrInvalidRequest
 	}

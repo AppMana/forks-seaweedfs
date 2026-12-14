@@ -60,10 +60,19 @@ func AppendQueryParameter(rawURL, key, value string) string {
 	return result + fragment
 }
 
+// loadJwtConfig installs the volume read-signing key. Under
+// GODEBUG=fips140=only it keeps the key in effect when jwt.signing.key or
+// jwt.signing.read.key is too short, the same keys a volume server's reload
+// refuses, so this process signs reads with the key the volume servers check.
 func loadJwtConfig() {
 	v := util.GetViper()
+	key := v.GetString("jwt.signing.read.key")
+	if err := util.CheckFips140HmacKeys([]string{"jwt.signing.key", "jwt.signing.read.key"}, []string{v.GetString("jwt.signing.key"), key}); err != nil {
+		glog.Errorf("JWT reload: keeping the volume read signing key in effect, because %v", err)
+		return
+	}
 	jwtSigningReadConfigPtr.Store(&jwtSigningReadConfig{
-		key:     security.SigningKey(v.GetString("jwt.signing.read.key")),
+		key:     security.SigningKey(key),
 		expires: v.GetInt("jwt.signing.read.expires_after_seconds"),
 	})
 }
@@ -116,7 +125,7 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 	response, err := GetGlobalHttpClient().Do(request)
 	if err != nil {
 		if ctx.Err() == nil {
-			recordUnreachable(request.URL.Host)
+			recordUnreachable(request.URL.Host, err)
 		}
 		return nil, true, err
 	}
@@ -126,6 +135,11 @@ func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgr
 
 	if response.StatusCode >= 400 {
 		retryable := response.StatusCode >= 500
+		if response.StatusCode == http.StatusNotFound {
+			// same text as before; errors.Is(err, ErrNotFound) now holds, as
+			// it does on the unencrypted read paths
+			return nil, retryable, notFoundError{StatusError(url, response)}
+		}
 		return nil, retryable, StatusError(url, response)
 	}
 
@@ -174,8 +188,10 @@ func maybeAddAuth(req *http.Request, jwt string) {
 	}
 }
 
-func Delete(url string, jwt string) error {
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
+// Delete sends a DELETE to url. The request, its answer included, ends when
+// ctx does.
+func Delete(ctx context.Context, url string, jwt string) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return err
 	}
@@ -199,11 +215,16 @@ func Delete(url string, jwt string) error {
 			return errors.New(s)
 		}
 	}
+	if len(body) == 0 {
+		return errors.New(resp.Status)
+	}
 	return errors.New(string(body))
 }
 
-func DeleteProxied(url string, jwt string) (body []byte, httpStatus int, err error) {
-	req, err := http.NewRequest(http.MethodDelete, url, nil)
+// DeleteProxied sends a DELETE to url and returns the answer's body and
+// status. The request, its answer included, ends when ctx does.
+func DeleteProxied(ctx context.Context, url string, jwt string) (body []byte, httpStatus int, err error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodDelete, url, nil)
 	if err != nil {
 		return
 	}
@@ -416,7 +437,7 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	r, err := GetGlobalHttpClient().Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			recordUnreachable(req.URL.Host)
+			recordUnreachable(req.URL.Host, err)
 		}
 		return true, err
 	}
@@ -451,6 +472,11 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	default:
 		reader = raw
 	}
+	var body io.Reader = reader
+	if size > 0 {
+		// a truncated chunk's needle can hold more than the chunk's recorded size
+		body = io.LimitReader(reader, int64(size))
+	}
 
 	var (
 		m int
@@ -466,11 +492,15 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		default:
 		}
 
-		m, err = reader.Read(buf)
+		m, err = body.Read(buf)
 		if m > 0 {
 			fn(buf[:m])
 		}
 		if err == io.EOF {
+			// a needle that fails its checksum aborts the response at the end
+			if _, err = io.Copy(io.Discard, reader); err != nil {
+				return true, err
+			}
 			return false, nil
 		}
 		if err != nil {
@@ -483,7 +513,11 @@ func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
 	encryptedData, retryable, err := getAuthenticated(ctx, fileUrl, jwt, progress)
 	if err != nil {
-		return retryable, fmt.Errorf("fetch %s: %v", fileUrl, err)
+		if errors.Is(err, ErrNotFound) {
+			// as on the plain read: another location may hold the needle
+			retryable = true
+		}
+		return retryable, fmt.Errorf("fetch %s: %w", fileUrl, err)
 	}
 	decryptedData, err := util.Decrypt(encryptedData, util.CipherKey(cipherKey))
 	if err != nil {
@@ -498,7 +532,7 @@ func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte
 	if len(decryptedData) < int(offset)+size {
 		return false, fmt.Errorf("read decrypted %s size %d [%d, %d)", fileUrl, len(decryptedData), offset, int(offset)+size)
 	}
-	if isFullChunk {
+	if isFullChunk && size == 0 {
 		fn(decryptedData)
 	} else {
 		sliceEnd := int(offset) + size
@@ -545,6 +579,23 @@ func ReadUrlAsReaderCloser(fileUrl string, jwt string, rangeHeader string) (*htt
 
 	return r, reader, nil
 }
+
+// NotFoundEverywhere keeps a chunk read's last error as ErrNotFound only when
+// no other location of the same pass failed differently: a 404 from one
+// replica while another is down or answering 5xx does not mean the chunk is
+// gone. It returns last unchanged otherwise.
+func NotFoundEverywhere(last, other error) error {
+	if last == nil || other == nil || !errors.Is(last, ErrNotFound) {
+		return last
+	}
+	return fmt.Errorf("%v; another location: %w", last, other)
+}
+
+// notFoundError is a 404's StatusError that also matches ErrNotFound, keeping
+// the status line and the server's message as its text.
+type notFoundError struct{ error }
+
+func (e notFoundError) Unwrap() []error { return []error{e.error, ErrNotFound} }
 
 // StatusError adds the message a server writes into the body of a failed
 // request, such as a volume server CRC mismatch, to the status line. It waits
@@ -596,10 +647,15 @@ var unwantedBodyTimeout = 5 * time.Second
 // closed, which drops the connection, and what read collected must not be used.
 func readUnwantedBody(resp *http.Response, read func()) bool {
 	if !resp.Uncompressed {
+		// closing the body fails a read blocked on it
 		timer := time.AfterFunc(unwantedBodyTimeout, func() { resp.Body.Close() })
 		read()
 		return timer.Stop()
 	}
+	// The transport is decoding gzip, and closing that body does not always
+	// fail a read: up to Go 1.26 the decoder reads the gzip header under a
+	// lock that Close also takes, so a response stalled there keeps both
+	// waiting until the connection dies. Leave them behind in that case.
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -706,20 +762,34 @@ type RefreshUrlsFunc func() []string
 // list for the reads that follow.
 func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []string, cipherKey []byte, isGzipped bool, isFullChunk bool, offset int64, fileId string, refreshUrls RefreshUrlsFunc) (n int, err error) {
 
-	var jwt security.EncodedJwt
-	if len(urlStrings) > 0 && IsProxyChunkUrl(urlStrings[0]) {
-		jwt = security.EncodedJwt(JwtForFilerServer(false))
-	} else {
+	// A filer-issued read token (VolumeReadToken) can have only seconds of life
+	// when it is minted, and a retry backoff can outlast it. Select the token
+	// per attempt so each volume request carries a current credential instead
+	// of an expired one, which the volume server rejects as non-retryable. The
+	// proxy credential is a filer token taken once.
+	proxy := len(urlStrings) > 0 && IsProxyChunkUrl(urlStrings[0])
+	var proxyJwt security.EncodedJwt
+	if proxy {
+		proxyJwt = security.EncodedJwt(JwtForFilerServer(false))
+	}
+	selectJwt := func() security.EncodedJwt {
+		if proxy {
+			return proxyJwt
+		}
+		if token, ok := security.VolumeReadToken(ctx, fileId); ok {
+			return security.EncodedJwt(token)
+		}
 		loadJwtConfigOnce.Do(loadJwtConfig)
 		if cfg := jwtSigningReadConfigPtr.Load(); cfg != nil && len(cfg.key) > 0 {
-			jwt = security.GenJwtForVolumeServer(cfg.key, cfg.expires, fileId)
+			return security.GenJwtForVolumeServer(cfg.key, cfg.expires, fileId)
 		}
+		return ""
 	}
 
 	// For unencrypted, non-gzipped full chunks, use direct buffer read
 	// This avoids the 64KB intermediate buffer and callback overhead
 	if cipherKey == nil && !isGzipped && isFullChunk {
-		return retriedFetchChunkDataDirect(ctx, buffer, urlStrings, string(jwt), fileId, refreshUrls)
+		return retriedFetchChunkDataDirect(ctx, buffer, urlStrings, selectJwt, fileId, refreshUrls)
 	}
 
 	var shouldRetry bool
@@ -741,7 +811,7 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 				}
 				done := beginReplicaRead(attemptCtx, hostOf(urlString))
 				m := 0
-				retryable, readErr := readUrlAsStream(attemptCtx, AppendQueryParameter(urlString, "readDeleted", "true"), string(jwt), cipherKey, isGzipped, isFullChunk, offset, len(dst), func(data []byte) {
+				retryable, readErr := readUrlAsStream(attemptCtx, AppendQueryParameter(urlString, "readDeleted", "true"), string(selectJwt()), cipherKey, isGzipped, isFullChunk, offset, len(dst), func(data []byte) {
 					select {
 					case <-attemptCtx.Done():
 						return
@@ -785,7 +855,7 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 // retriedFetchChunkDataDirect reads chunk data directly into the buffer without
 // intermediate buffering. This reduces memory copies and improves throughput
 // for large chunk reads.
-func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings []string, jwt, fileId string, refreshUrls RefreshUrlsFunc) (n int, err error) {
+func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings []string, selectJwt func() security.EncodedJwt, fileId string, refreshUrls RefreshUrlsFunc) (n int, err error) {
 	var shouldRetry bool
 	hedging := &readHedges{}
 	var verifiedMu sync.Mutex
@@ -809,7 +879,7 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 					verifiedMu.Unlock()
 				}
 				done := beginReplicaRead(attemptCtx, hostOf(urlString))
-				m, retryable, readErr := readUrlDirectToBufferFromWithProgress(attemptCtx, AppendQueryParameter(urlString, "readDeleted", "true"), jwt, dst, from, progress)
+				m, retryable, readErr := readUrlDirectToBufferFromWithProgress(attemptCtx, AppendQueryParameter(urlString, "readDeleted", "true"), string(selectJwt()), dst, from, progress)
 				done(max(0, m-from), readErr)
 				if !scratch && m > from {
 					verifiedMu.Lock()
@@ -856,6 +926,12 @@ func parseContentRange(header string) (start, end, total int, ok bool) {
 	return
 }
 
+// readUrlDirectToBuffer reads HTTP response directly into the provided buffer,
+// avoiding intermediate buffer allocations and copies.
+func readUrlDirectToBuffer(ctx context.Context, fileUrl, jwt string, buffer []byte, progress *chunkProgress) (n int, retryable bool, err error) {
+	return readUrlDirectToBufferFromWithProgress(ctx, fileUrl, jwt, buffer, 0, progress)
+}
+
 // readUrlDirectToBufferFrom fills buffer[from:] with the object's bytes from
 // offset from on, and returns how many leading bytes of buffer are valid. For
 // from > 0 it sends a Range request and accepts only a 206 whose range starts
@@ -882,7 +958,7 @@ func readUrlDirectToBufferFromWithProgress(ctx context.Context, fileUrl, jwt str
 	r, err := GetGlobalHttpClient().Do(req)
 	if err != nil {
 		if ctx.Err() == nil {
-			recordUnreachable(req.URL.Host)
+			recordUnreachable(req.URL.Host, err)
 		}
 		return from, true, err
 	}

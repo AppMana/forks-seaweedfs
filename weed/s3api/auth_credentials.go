@@ -2,6 +2,7 @@ package s3api
 
 import (
 	"context"
+	"crypto/x509"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,7 +10,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"regexp"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -27,6 +28,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3bucket"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 	"google.golang.org/protobuf/reflect/protoreflect"
@@ -85,7 +87,17 @@ type IdentityAccessManagement struct {
 	// primeBucketForIAM loads a bucket's config (and with it the advanced-IAM
 	// bucket-policy mirror backfill) before an IAM authorization that will
 	// evaluate that mirror. Set by NewS3ApiServer; nil in tests.
-	primeBucketForIAM func(bucket string)
+	primeBucketForIAM func(bucket string) s3err.ErrorCode
+
+	// objectEntryForPolicy returns the extended attributes of the object a
+	// request names, for bucket policy conditions on its existing tags. Set by
+	// NewS3ApiServer; nil in tests.
+	objectEntryForPolicy func(r *http.Request, bucket, object string) (map[string][]byte, bool)
+
+	// bucketMissing reports whether a bucket is known NOT to exist; a failed
+	// lookup is not "missing". Used only by refineDenialForBucketName. Set by
+	// NewS3ApiServer; nil in tests, which keeps every denial 403.
+	bucketMissing func(bucket string) bool
 
 	// Cached policy engine for IAM policy fallback evaluation.
 	// Keyed by policy name, kept in sync by PutPolicy/DeletePolicy.
@@ -123,19 +135,44 @@ type IdentityAccessManagement struct {
 	// snapshot through commit) so an older snapshot cannot overwrite a newer
 	// one
 	reloadMu sync.Mutex
+
+	// inFlight tracks the authorized requests being served, so a change that
+	// revokes their access aborts them.
+	inFlight *inFlightRequests
 }
 
 type Identity struct {
-	Name          string
-	Account       *Account
-	Credentials   []*Credential
-	Actions       []Action
-	PolicyNames   []string               // Attached IAM policy names
-	PrincipalArn  string                 // ARN for IAM authorization (e.g., "arn:aws:iam::account-id:user/username")
-	Disabled      bool                   // User status: false = enabled (default), true = disabled
-	Claims        map[string]interface{} // JWT claims for policy substitution
-	IsStatic      bool                   // Whether identity was loaded from static config (immutable)
-	IdentityClaim string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
+	Name                 string
+	Account              *Account
+	Credentials          []*Credential
+	Actions              []Action
+	permissionBoundary   []Action
+	serviceAccountParent *Identity
+	PolicyNames          []string               // Attached IAM policy names
+	PrincipalArn         string                 // ARN for IAM authorization (e.g., "arn:aws:iam::account-id:user/username")
+	Disabled             bool                   // User status: false = enabled (default), true = disabled
+	Claims               map[string]interface{} // JWT claims for policy substitution
+	IsStatic             bool                   // Whether identity was loaded from static config (immutable)
+	IdentityClaim        string                 // Authoritative OIDC identity claim for audit logging (preferred_username/email/sub); empty for non-federated sessions
+	Certificates         []*iam_pb.CertificateMatch
+}
+
+func identityForServiceAccount(parent *Identity, sa *iam_pb.ServiceAccount, credential *Credential) *Identity {
+	if len(sa.Actions) == 0 {
+		return parent
+	}
+	identity := *parent
+	identity.Credentials = []*Credential{credential}
+	identity.serviceAccountParent = parent
+	identity.permissionBoundary = make([]Action, 0, len(sa.Actions))
+	for _, action := range sa.Actions {
+		identity.permissionBoundary = append(identity.permissionBoundary, Action(action))
+	}
+	return &identity
+}
+
+func (identity *Identity) belongsTo(parent *Identity) bool {
+	return identity == parent || identity != nil && identity.serviceAccountParent == parent
 }
 
 // Account represents a system user, a system user can
@@ -375,6 +412,8 @@ func NewIdentityAccessManagementWithStore(option *S3ApiServerOption, filerClient
 	iam.stopChan = make(chan struct{})
 	iam.reloadCh = make(chan struct{}, 1)
 	go iam.reloadRetryLoop()
+	iam.inFlight = newInFlightRequests()
+	go iam.revalidateLoop()
 	iam.grpcDialOption = option.GrpcDialOption
 
 	// First, try to load configurations from file or filer
@@ -687,15 +726,19 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 		glog.Warningf("S3 config %s: ignoring unknown top-level keys %v", fileName, unknown)
 	}
 
-	// Initialize KMS if configuration contains KMS settings
-	if err := iam.initializeKMSFromConfig(content); err != nil {
-		glog.Warningf("KMS initialization failed: %v", err)
+	// The identities are parsed before KMS is loaded, so a file whose identities don't parse
+	// changes neither.
+	config, err := parseS3ApiConfiguration(content, true)
+	if err != nil {
+		return err
 	}
+
+	// The identities still apply when the KMS block fails, so a reload can revoke access.
+	kmsErr := iam.initializeKMSFromConfig(content)
 
 	// fromStaticFile=true: this file is the source of truth for its static
 	// identities, so a reload overwrites them (e.g. a rotated secretKey).
-	config, err := iam.loadS3ApiConfigurationFromBytes(content, true)
-	if err != nil {
+	if err := iam.loadS3ApiConfigurationWithSource(config, true); err != nil {
 		return err
 	}
 	// Identities listed in a config file are static (immutable). Mark them on
@@ -705,6 +748,9 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromFile(fileName str
 	// later dynamic merges.
 	iam.markStaticIdentities(config)
 	iam.updateCredentialManagerStaticIdentities()
+	if kmsErr != nil {
+		return fmt.Errorf("load KMS: %w", kmsErr)
+	}
 	return nil
 }
 
@@ -739,6 +785,17 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromBytes(content []b
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromBytes(content []byte, fromStaticFile bool) (*iam_pb.S3ApiConfiguration, error) {
+	s3ApiConfiguration, err := parseS3ApiConfiguration(content, fromStaticFile)
+	if err != nil {
+		return nil, err
+	}
+	if err := iam.loadS3ApiConfigurationWithSource(s3ApiConfiguration, fromStaticFile); err != nil {
+		return nil, err
+	}
+	return s3ApiConfiguration, nil
+}
+
+func parseS3ApiConfiguration(content []byte, fromStaticFile bool) (*iam_pb.S3ApiConfiguration, error) {
 	s3ApiConfiguration := &iam_pb.S3ApiConfiguration{}
 	if err := filer.ParseS3ConfigurationFromBytes(normalizeAdvancedIAMPolicies(content), s3ApiConfiguration); err != nil {
 		glog.Warningf("unmarshal error: %v", err)
@@ -757,14 +814,8 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationFromBytes(content []b
 	if err := filer.CheckDuplicateAccessKey(s3ApiConfiguration); err != nil {
 		return nil, err
 	}
-
-	if err := iam.loadS3ApiConfigurationWithSource(s3ApiConfiguration, fromStaticFile); err != nil {
-		return nil, err
-	}
 	return s3ApiConfiguration, nil
 }
-
-var credentialEnvRef = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)\}`)
 
 // expandCredentialEnvRefs resolves ${VAR} references in the keys of a static
 // config file, so a deployment can keep the keys in its own secret store and
@@ -777,8 +828,8 @@ func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
 	for _, ident := range config.Identities {
 		kept := ident.Credentials[:0]
 		for _, cred := range ident.Credentials {
-			accessKey, accessResolved := expandEnvRefs(cred.AccessKey)
-			secretKey, secretResolved := expandEnvRefs(cred.SecretKey)
+			accessKey, accessResolved := util.ExpandEnvRefs(cred.AccessKey)
+			secretKey, secretResolved := util.ExpandEnvRefs(cred.SecretKey)
 			if !accessResolved || !secretResolved {
 				glog.Warningf("identity %s: dropping credential %s, it references an unset environment variable", ident.Name, cred.AccessKey)
 				continue
@@ -788,30 +839,6 @@ func expandCredentialEnvRefs(config *iam_pb.S3ApiConfiguration) {
 		}
 		ident.Credentials = kept
 	}
-}
-
-// expandEnvRefs reports false when any reference is malformed or names a
-// variable that is unset or empty, leaving the reference in place for the
-// caller to reject.
-func expandEnvRefs(value string) (string, bool) {
-	if !strings.Contains(value, "${") {
-		return value, true
-	}
-	// Every ${ has to open a well-formed reference. A typo like ${MY-VAR} matches
-	// nothing, so it would otherwise survive substitution as a literal key.
-	if strings.Count(value, "${") != len(credentialEnvRef.FindAllString(value, -1)) {
-		return value, false
-	}
-	resolved := true
-	expanded := credentialEnvRef.ReplaceAllStringFunc(value, func(ref string) string {
-		env, found := os.LookupEnv(ref[2 : len(ref)-1])
-		if !found || env == "" {
-			resolved = false
-			return ref
-		}
-		return env
-	})
-	return expanded, resolved
 }
 
 func (iam *IdentityAccessManagement) loadS3ApiConfiguration(config *iam_pb.S3ApiConfiguration) error {
@@ -840,6 +867,7 @@ func (iam *IdentityAccessManagement) loadS3ApiConfigurationWithSource(config *ia
 
 // ReplaceS3ApiConfiguration completely replaces the current configuration (used when no static config)
 func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3ApiConfiguration) error {
+	warnFips140ShortSecrets(config)
 	var identities []*Identity
 	var identityAnonymous *Identity
 	accessKeyIdent := make(map[string]*Identity)
@@ -908,6 +936,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 			PrincipalArn: generatePrincipalArn(ident.Name),
 			Disabled:     ident.Disabled, // false (default) = enabled, true = disabled
 			PolicyNames:  ident.PolicyNames,
+			Certificates: ident.Certificates,
 		}
 		if ident.Name == AccountAnonymous.Id {
 			t.Account = &AccountAnonymous
@@ -958,7 +987,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 			Expiration: sa.Expiration, // Populate expiration from service account
 		}
 		parentIdent.Credentials = append(parentIdent.Credentials, cred)
-		accessKeyIdent[sa.Credential.AccessKey] = parentIdent
+		accessKeyIdent[sa.Credential.AccessKey] = identityForServiceAccount(parentIdent, sa, cred)
 		glog.V(3).Infof("Loaded service account %s for parent %s (expiration: %d)", sa.Id, sa.ParentUser, sa.Expiration)
 	}
 
@@ -1031,6 +1060,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 		iam.m.RUnlock()
 	}
 
+	iam.revalidateInFlight()
 	return nil
 }
 
@@ -1041,6 +1071,7 @@ func (iam *IdentityAccessManagement) ReplaceS3ApiConfiguration(config *iam_pb.S3
 // isFullState marks config as the complete store snapshot, so dynamic identities
 // absent from it are removed; partial merges (a single pushed identity) pass false.
 func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3ApiConfiguration, fromStaticFile bool, isFullState bool) error {
+	warnFips140ShortSecrets(config)
 	// Start with current configuration (which includes static identities)
 	iam.m.RLock()
 	identities := make([]*Identity, len(iam.identities))
@@ -1127,6 +1158,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			PrincipalArn: generatePrincipalArn(ident.Name),
 			Disabled:     ident.Disabled,
 			PolicyNames:  ident.PolicyNames,
+			Certificates: ident.Certificates,
 			// File identities are static; set it here so the published identity is
 			// never briefly observable as non-static (RemoveIdentity guards on it).
 			IsStatic: fromStaticFile,
@@ -1165,7 +1197,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			oldIdentity := identities[existingIdx]
 			for _, oldCred := range oldIdentity.Credentials {
 				// Only remove if it still points to this identity
-				if accessKeyIdent[oldCred.AccessKey] == oldIdentity {
+				if accessKeyIdent[oldCred.AccessKey].belongsTo(oldIdentity) {
 					delete(accessKeyIdent, oldCred.AccessKey)
 				}
 			}
@@ -1205,7 +1237,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			}
 			delete(nameToIdentity, existing.Name)
 			for _, cred := range existing.Credentials {
-				if accessKeyIdent[cred.AccessKey] == existing {
+				if accessKeyIdent[cred.AccessKey].belongsTo(existing) {
 					delete(accessKeyIdent, cred.AccessKey)
 				}
 			}
@@ -1242,18 +1274,18 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		}
 
 		// Check if this access key already exists in parent's credentials to avoid duplicates
-		alreadyExists := false
+		var existingCredential *Credential
 		for _, existingCred := range parentIdent.Credentials {
 			if existingCred.AccessKey == sa.Credential.AccessKey {
-				alreadyExists = true
+				existingCredential = existingCred
 				break
 			}
 		}
 
-		if alreadyExists {
+		if existingCredential != nil {
 			glog.V(3).Infof("Service account %s credential already exists for parent %s, skipping", sa.Id, sa.ParentUser)
 			// Ensure accessKeyIdent mapping is correct
-			accessKeyIdent[sa.Credential.AccessKey] = parentIdent
+			accessKeyIdent[sa.Credential.AccessKey] = identityForServiceAccount(parentIdent, sa, existingCredential)
 			continue
 		}
 
@@ -1265,7 +1297,7 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 			Expiration: sa.Expiration,
 		}
 		parentIdent.Credentials = append(parentIdent.Credentials, cred)
-		accessKeyIdent[sa.Credential.AccessKey] = parentIdent
+		accessKeyIdent[sa.Credential.AccessKey] = identityForServiceAccount(parentIdent, sa, cred)
 		glog.V(3).Infof("Loaded service account %s for dynamic parent %s (expiration: %d)", sa.Id, sa.ParentUser, sa.Expiration)
 	}
 
@@ -1346,11 +1378,13 @@ func (iam *IdentityAccessManagement) MergeS3ApiConfiguration(config *iam_pb.S3Ap
 		}
 	}
 
+	iam.revalidateInFlight()
 	return nil
 }
 
 func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	glog.V(1).Infof("IAM: remove identity %s", name)
+	defer iam.revalidateInFlight()
 	iam.m.Lock()
 	defer iam.m.Unlock()
 
@@ -1375,7 +1409,7 @@ func (iam *IdentityAccessManagement) RemoveIdentity(name string) {
 	// Remove from maps
 	delete(iam.nameToIdentity, name)
 	for _, cred := range identity.Credentials {
-		if iam.accessKeyIdent[cred.AccessKey] == identity {
+		if iam.accessKeyIdent[cred.AccessKey].belongsTo(identity) {
 			delete(iam.accessKeyIdent, cred.AccessKey)
 		}
 	}
@@ -1429,6 +1463,17 @@ func (iam *IdentityAccessManagement) UpsertIdentity(ident *iam_pb.Identity) erro
 					return fmt.Errorf("failed to marshal inline policy %q for user %q: %w", policyName, ident.Name, err)
 				}
 				config.Policies = append(config.Policies, &iam_pb.Policy{Name: runtimeName, Content: string(content)})
+			}
+		}
+		// The proto carries only the user's own keys; the merge replaces the
+		// identity, so its service account keys have to come from the store.
+		serviceAccounts, err := iam.credentialManager.ListServiceAccounts(context.Background())
+		if err != nil {
+			return err
+		}
+		for _, sa := range serviceAccounts {
+			if sa.ParentUser == ident.Name {
+				config.ServiceAccounts = append(config.ServiceAccounts, sa)
 			}
 		}
 	}
@@ -1623,6 +1668,68 @@ func (iam *IdentityAccessManagement) LookupAnonymous() (identity *Identity, foun
 	return nil, false
 }
 
+// authenticateUnsigned names the identity of a request that carries no
+// signature or token: the one matching the client certificate the gateway
+// verified, else the anonymous identity. It returns no identity when neither
+// applies, or when more than one identity matches the certificate.
+func (iam *IdentityAccessManagement) authenticateUnsigned(r *http.Request) (*Identity, s3err.ErrorCode, string) {
+	if identity, matches := iam.lookupByCertificate(r); matches > 0 {
+		if matches > 1 {
+			glog.Warningf("client certificate %q matches %d identities", r.TLS.VerifiedChains[0][0].Subject, matches)
+			return nil, s3err.ErrAccessDenied, "Certificate"
+		}
+		if identity.Disabled {
+			return nil, s3err.ErrAccessDenied, "Certificate"
+		}
+		return identity, s3err.ErrNone, "Certificate"
+	}
+	if identity, found := iam.LookupAnonymous(); found {
+		return identity, s3err.ErrNone, "Anonymous"
+	}
+	return nil, s3err.ErrAccessDenied, "Anonymous"
+}
+
+// isAnonymousRequest reports a request that carries no signature or token and
+// whose client certificate names no identity.
+func (iam *IdentityAccessManagement) isAnonymousRequest(r *http.Request) bool {
+	if getRequestAuthType(r) != authTypeAnonymous {
+		return false
+	}
+	_, matches := iam.lookupByCertificate(r)
+	return matches == 0
+}
+
+// lookupByCertificate returns an identity the client certificate the gateway
+// verified matches, and how many identities it matches.
+func (iam *IdentityAccessManagement) lookupByCertificate(r *http.Request) (match *Identity, matches int) {
+	if iam == nil || r.TLS == nil || len(r.TLS.VerifiedChains) == 0 || len(r.TLS.VerifiedChains[0]) == 0 {
+		return nil, 0
+	}
+	cert := r.TLS.VerifiedChains[0][0]
+	iam.m.RLock()
+	defer iam.m.RUnlock()
+	for _, identity := range iam.identities {
+		if slices.ContainsFunc(identity.Certificates, func(m *iam_pb.CertificateMatch) bool { return certificateMatches(m, cert) }) {
+			match = identity
+			matches++
+		}
+	}
+	return match, matches
+}
+
+func certificateMatches(m *iam_pb.CertificateMatch, cert *x509.Certificate) bool {
+	if m.GetUriSan() == "" && m.GetDnsSan() == "" && m.GetSubjectCn() == "" {
+		return false
+	}
+	if m.GetUriSan() != "" && !slices.ContainsFunc(cert.URIs, func(u *url.URL) bool { return u.String() == m.GetUriSan() }) {
+		return false
+	}
+	if m.GetDnsSan() != "" && !slices.ContainsFunc(cert.DNSNames, func(name string) bool { return strings.EqualFold(name, m.GetDnsSan()) }) {
+		return false
+	}
+	return m.GetSubjectCn() == "" || cert.Subject.CommonName == m.GetSubjectCn()
+}
+
 func (iam *IdentityAccessManagement) lookupByIdentityName(name string) *Identity {
 	iam.m.RLock()
 	defer iam.m.RUnlock()
@@ -1705,22 +1812,22 @@ func (iam *IdentityAccessManagement) Auth(f http.HandlerFunc, action Action) htt
 		// authRequestWithAuthType keeps the resolved identity when authN
 		// succeeds but authZ denies, so the denied request still audits its
 		// requester; a failed authN resolves no identity at all.
+		since := iam.inFlightGeneration()
 		identity, errCode, _ := iam.authRequestWithAuthType(r, action)
-		errCode = refineDenialForBucketName(r, identity, errCode)
+		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
 
-		iam.handleAuthResult(w, r, identity, errCode, f)
+		iam.handleAuthResult(w, r, identity, errCode, iam.abortWhenRevoked(f, identity, action, since))
 	}
 }
 
 // AuthPostPolicy is a specialized authentication wrapper for PostPolicy requests.
 // It allows requests with multipart/form-data to proceed even if classified as Anonymous,
-// because the actual authentication (signature verification) for ALL PostPolicy requests is
-// performed unconditionally in PostPolicyBucketHandler.doesPolicySignatureMatch().
-// This delegation only defers the initial authentication classification; it does NOT bypass
-// signature verification, which is mandatory for all PostPolicy uploads.
+// because PostPolicy signature verification happens in PostPolicyBucketHandler when auth
+// is enabled. This delegation only defers the initial authentication classification; it
+// does NOT bypass signature verification for authenticated uploads.
 func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action Action) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		scrubInternalHeaders(r)
@@ -1746,7 +1853,7 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 			}
 		}
 
-		errCode = refineDenialForBucketName(r, identity, errCode)
+		errCode = iam.refineDenialForBucketName(r, identity, errCode)
 		if errCode != s3err.ErrNone {
 			glog.V(3).Infof("auth error: %v", errCode)
 		}
@@ -1755,23 +1862,47 @@ func (iam *IdentityAccessManagement) AuthPostPolicy(f http.HandlerFunc, action A
 	}
 }
 
-// refineDenialForBucketName answers 400 InvalidBucketName, as AWS S3 does,
-// when an authenticated caller is denied on a bucket whose name breaks the S3
-// naming rules. The rules are public and the answer depends on the name alone,
-// so it tells the caller nothing about which buckets exist. Authentication
-// failures (no identity resolved) and every other answer are left unchanged.
-func refineDenialForBucketName(r *http.Request, identity *Identity, errCode s3err.ErrorCode) s3err.ErrorCode {
+// refineDenialForBucketName refines a denial to the answer AWS S3 gives for
+// the bucket the request names, when the caller resolved to an identity:
+//   - 400 InvalidBucketName when the name breaks the S3 naming rules. The
+//     rules are public, so this tells the caller nothing about which buckets
+//     exist, and it applies to the anonymous identity too;
+//   - 404 NoSuchBucket when the bucket does not exist. The anonymous identity
+//     keeps 403, as anonymous object reads mask a missing bucket; a
+//     bucket-level PUT (CreateBucket, or configuring a bucket) keeps 403, as
+//     AWS answers a refused create; a lookup that fails, or no lookup wired,
+//     keeps 403: unknown is never "missing".
+//
+// Authentication failures (no identity resolved) and every other answer are
+// left unchanged.
+func (iam *IdentityAccessManagement) refineDenialForBucketName(r *http.Request, identity *Identity, errCode s3err.ErrorCode) s3err.ErrorCode {
 	if errCode != s3err.ErrAccessDenied || identity == nil {
 		return errCode
 	}
-	bucket, _ := s3_constants.GetBucketAndObject(r)
+	bucket, object := s3_constants.GetBucketAndObject(r)
 	if bucket == "" {
 		return errCode
 	}
 	if !isASCIIBucketName(bucket) || s3bucket.VerifyS3BucketName(bucket) != nil {
 		return s3err.ErrInvalidBucketName
 	}
+	if iam.bucketMissing == nil || isAnonymousIdentity(identity) {
+		return errCode
+	}
+	if r.Method == http.MethodPut && (object == "" || object == "/") {
+		return errCode
+	}
+	if iam.bucketMissing(bucket) {
+		return s3err.ErrNoSuchBucket
+	}
 	return errCode
+}
+
+// The configured anonymous identity always carries the anonymous name and
+// account, so no read of iam.identityAnonymous (and of iam.m) is needed.
+func isAnonymousIdentity(identity *Identity) bool {
+	return identity.Name == "" || identity.Name == s3_constants.AccountAnonymousId ||
+		(identity.Account != nil && identity.Account.Id == s3_constants.AccountAnonymousId)
 }
 
 // isASCIIBucketName reports whether name uses only the characters S3 allows
@@ -1843,27 +1974,40 @@ func (iam *IdentityAccessManagement) AuthenticateRequest(r *http.Request) (*Iden
 	return ident, err
 }
 
+// internalHeaders are canonicalized once: several are not in canonical form,
+// and Header.Del would canonicalize them again on every request.
+var internalHeaders = func() []string {
+	keys := []string{
+		s3_constants.SeaweedFSPrincipalHeader,
+		s3_constants.SeaweedFSSessionTokenHeader,
+		s3_constants.ExtObjectLockModeKey,
+		s3_constants.ExtRetentionUntilDateKey,
+		s3_constants.ExtLegalHoldKey,
+		s3_constants.ExtVersionIdKey,
+		s3_constants.SeaweedFSSSEKMSBaseIVHeader,
+		s3_constants.SeaweedFSSSES3BaseIVHeader,
+		s3_constants.SeaweedFSSSES3KeyDataHeader,
+	}
+	for i, key := range keys {
+		keys[i] = http.CanonicalHeaderKey(key)
+	}
+	return keys
+}()
+
 // scrubInternalHeaders drops internal headers only the server may set, so
 // client-supplied values cannot spoof identity claims or reach the handlers'
 // internal consumers (putToFiler persists the object-lock and version-id ones
 // into authoritative metadata; the SSE ones carry key material between handler
 // stages of a request). The server sets them itself after this point.
 func scrubInternalHeaders(r *http.Request) {
-	r.Header.Del(s3_constants.SeaweedFSPrincipalHeader)
-	r.Header.Del(s3_constants.SeaweedFSSessionTokenHeader)
-	r.Header.Del(s3_constants.ExtObjectLockModeKey)
-	r.Header.Del(s3_constants.ExtRetentionUntilDateKey)
-	r.Header.Del(s3_constants.ExtLegalHoldKey)
-	r.Header.Del(s3_constants.ExtVersionIdKey)
-	r.Header.Del(s3_constants.SeaweedFSSSEKMSBaseIVHeader)
-	r.Header.Del(s3_constants.SeaweedFSSSES3BaseIVHeader)
-	r.Header.Del(s3_constants.SeaweedFSSSES3KeyDataHeader)
+	for _, key := range internalHeaders {
+		delete(r.Header, key)
+	}
 }
 
 func (iam *IdentityAccessManagement) authenticateRequestInternal(r *http.Request) (*Identity, s3err.ErrorCode, authType) {
 	var identity *Identity
 	var s3Err s3err.ErrorCode
-	var found bool
 	var amzAuthType string
 
 	// Clearing them here — the shared entry point for every auth path —
@@ -1907,10 +2051,9 @@ func (iam *IdentityAccessManagement) authenticateRequestInternal(r *http.Request
 			amzAuthType = "Jwt"
 		default:
 			glog.V(4).Infof("unsigned streaming upload, anonymous request")
-			amzAuthType = "Anonymous"
-			if identity, found = iam.LookupAnonymous(); !found {
+			if identity, s3Err, amzAuthType = iam.authenticateUnsigned(r); identity == nil {
 				r.Header.Set(s3_constants.AmzAuthType, amzAuthType)
-				return identity, s3err.ErrAccessDenied, reqAuthType
+				return identity, s3Err, reqAuthType
 			}
 		}
 	case authTypeJWT:
@@ -1924,10 +2067,9 @@ func (iam *IdentityAccessManagement) authenticateRequestInternal(r *http.Request
 			return identity, s3err.ErrNotImplemented, reqAuthType
 		}
 	case authTypeAnonymous:
-		amzAuthType = "Anonymous"
-		if identity, found = iam.LookupAnonymous(); !found {
+		if identity, s3Err, amzAuthType = iam.authenticateUnsigned(r); identity == nil {
 			r.Header.Set(s3_constants.AmzAuthType, amzAuthType)
-			return identity, s3err.ErrAccessDenied, reqAuthType
+			return identity, s3Err, reqAuthType
 		}
 	default:
 		return identity, s3err.ErrNotImplemented, reqAuthType
@@ -1957,6 +2099,14 @@ func isBucketListingRequest(r *http.Request, action Action) bool {
 	return object == "" || object == "/"
 }
 
+// addEmptyListPrefix reports a listing that names no prefix as s3:prefix "",
+// as AWS and the advanced IAM path do.
+func addEmptyListPrefix(conditions map[string][]string, r *http.Request, action Action) {
+	if _, ok := conditions["s3:prefix"]; !ok && isBucketListingRequest(r, action) {
+		conditions["s3:prefix"] = []string{""}
+	}
+}
+
 // multipartListingAction returns the scoped action for a request the router
 // sends to ListObjectPartsHandler or ListMultipartUploadsHandler, or "" for
 // any other request. It follows the route order in s3api_server.go and reads
@@ -1970,6 +2120,9 @@ func multipartListingAction(r *http.Request, action Action) Action {
 	query := r.URL.Query()
 	_, object := s3_constants.GetBucketAndObject(r)
 	if object != "" && object != "/" && query.Has("uploadId") {
+		if query.Has("part") {
+			return ""
+		}
 		return s3_constants.ACTION_LIST_PARTS
 	}
 	if query.Has("uploads") {
@@ -1984,14 +2137,21 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 	if s3Err != s3err.ErrNone {
 		return identity, s3Err, reqAuthType
 	}
+	return identity, iam.authorizeRequest(r, identity, action), reqAuthType
+}
 
+// authorizeRequest decides whether an authenticated identity may perform action
+// on the request's bucket and object. A request in flight is checked with it
+// again when its access changes.
+func (iam *IdentityAccessManagement) authorizeRequest(r *http.Request, identity *Identity, action Action) s3err.ErrorCode {
 	bucket, object := s3_constants.GetBucketAndObject(r)
-	// Verify the original signature first, then evaluate policies against the
-	// effective PUT ACL, including signed query parameters hoisted by presigners.
+	// The signature was verified on the original request; evaluate policies
+	// against the effective PUT ACL, including signed query parameters hoisted
+	// by presigners.
 	originalRequest := r
-	r, s3Err = putObjectACLPolicyRequest(r, action, bucket, object)
+	r, s3Err := putObjectACLPolicyRequest(r, action, bucket, object)
 	if s3Err != s3err.ErrNone {
-		return identity, s3Err, reqAuthType
+		return s3Err
 	}
 	prefix := s3_constants.GetPrefix(r)
 
@@ -2011,7 +2171,10 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 	if action == s3_constants.ACTION_WRITE && r.Method == http.MethodPost &&
 		object == "" && r.URL.Query().Has("delete") {
 		r.Header.Set(s3_constants.AmzAccountId, identity.Account.Id)
-		return identity, s3err.ErrNone, reqAuthType
+		return s3err.ErrNone
+	}
+	if !(action == s3_constants.ACTION_LIST && bucket == "") && !identity.allowsPermissionBoundary(r, action, bucket, object) {
+		return s3err.ErrAccessDenied
 	}
 
 	// For ListBuckets, authorization is performed in the handler by iterating
@@ -2049,13 +2212,17 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 			if isBucketListingRequest(r, action) {
 				policyObject = ""
 			}
-			allowed, evaluated, err := iam.policyEngine.EvaluatePolicy(bucket, policyObject, string(action), principal, r, claims, nil)
+			if iam.primeBucketForIAM != nil && policyObject != "" && policyObject != "/" {
+				iam.primeBucketForIAM(bucket)
+			}
+			policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, policyObject, string(action), principal, r, claims)
+			r = policyReq
 
 			if err != nil {
 				// SECURITY: Fail-close on policy evaluation errors
 				// If we can't evaluate the policy, deny access rather than falling through to IAM
 				glog.Errorf("Error evaluating bucket policy for %s/%s: %v - denying access", bucket, object, err)
-				return identity, s3err.ErrAccessDenied, reqAuthType
+				return s3err.ErrAccessDenied
 			} else if evaluated {
 				// A bucket policy exists and was evaluated with a matching statement
 				if allowed {
@@ -2065,7 +2232,7 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 					// group, or session policy.
 					if iam.isActionExplicitlyDeniedByApplicablePolicies(r, identity, action, bucket, object) {
 						glog.V(3).Infof("identity policy explicitly denies %s to %s on %s/%s despite bucket policy allow", identity.Name, action, bucket, object)
-						return identity, s3err.ErrAccessDenied, reqAuthType
+						return s3err.ErrAccessDenied
 					}
 					glog.V(3).Infof("Bucket policy allows %s to %s on %s/%s (bypassing IAM)", identity.Name, action, bucket, object)
 					policyAllows = true
@@ -2073,7 +2240,7 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 					// Policy explicitly denies this action - deny access immediately
 					// Note: Explicit Deny in bucket policy overrides all other permissions
 					glog.V(3).Infof("Bucket policy explicitly denies %s to %s on %s/%s", identity.Name, action, bucket, object)
-					return identity, s3err.ErrAccessDenied, reqAuthType
+					return s3err.ErrAccessDenied
 				}
 			}
 			// If not evaluated (no policy or no matching statements), fall through to IAM/identity checks
@@ -2083,14 +2250,14 @@ func (iam *IdentityAccessManagement) authRequestWithAuthType(r *http.Request, ac
 		if !policyAllows {
 			// Use centralized permission check
 			if errCode := iam.VerifyActionPermission(r, identity, action, bucket, object); errCode != s3err.ErrNone {
-				return identity, errCode, reqAuthType
+				return errCode
 			}
 		}
 	}
 
 	originalRequest.Header.Set(s3_constants.AmzAccountId, identity.Account.Id)
 
-	return identity, s3err.ErrNone, reqAuthType
+	return s3err.ErrNone
 
 }
 
@@ -2119,7 +2286,10 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 	if identity == nil {
 		return false
 	}
-	if identity.isAdmin() {
+	if !identity.allowsPermissionBoundary(nil, action, bucket, objectKey) {
+		return false
+	}
+	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 		return true
 	}
 	for _, a := range identity.Actions {
@@ -2174,6 +2344,21 @@ func (identity *Identity) CanDo(action Action, bucket string, objectKey string) 
 	return false
 }
 
+func (identity *Identity) allowsPermissionBoundary(r *http.Request, action Action, bucket string, objectKey string) bool {
+	if identity == nil {
+		return false
+	}
+	if len(identity.permissionBoundary) == 0 {
+		return true
+	}
+	boundary := &Identity{Actions: identity.permissionBoundary}
+	if boundary.CanDo(action, bucket, objectKey) {
+		return true
+	}
+	listing := multipartListingAction(r, action)
+	return listing != "" && boundary.CanDo(listing, bucket, objectKey)
+}
+
 // hasListAction reports whether the identity carries any List-scoped legacy
 // action (e.g. "List", "List:*", "List:prefix-*") or has administrative
 // privileges. Used to decide whether a ListBuckets request from an anonymous
@@ -2199,6 +2384,9 @@ func (identity *Identity) hasListAction() bool {
 
 func (identity *Identity) isAdmin() bool {
 	if identity == nil {
+		return false
+	}
+	if len(identity.permissionBoundary) > 0 && !slices.Contains(identity.permissionBoundary, s3_constants.ACTION_ADMIN) {
 		return false
 	}
 	return slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN)
@@ -2473,6 +2661,7 @@ func (iam *IdentityAccessManagement) resyncIAMManagerPolicies() {
 	if err := iam.syncRuntimePoliciesToIAMManager(context.Background(), policies); err != nil {
 		glog.Warningf("Failed to sync runtime policies to IAM Manager: %v", err)
 	}
+	iam.revalidateInFlight()
 }
 
 // PruneBucketFromConfiguration removes any identity actions scoped to the given
@@ -2589,32 +2778,21 @@ func (iam *IdentityAccessManagement) LoadS3ApiConfigurationFromCredentialManager
 	return nil
 }
 
-// initializeKMSFromConfig loads KMS configuration from TOML format
+// initializeKMSFromConfig loads the optional "kms" block of the JSON identities file. A file
+// without one drops the providers, so a reload that took the block out turns SSE-KMS off.
 func (iam *IdentityAccessManagement) initializeKMSFromConfig(configContent []byte) error {
-	// JSON-only KMS configuration
-	if err := iam.initializeKMSFromJSON(configContent); err == nil {
-		glog.V(1).Infof("Successfully loaded KMS configuration from JSON format")
-		return nil
-	}
-
-	glog.V(2).Infof("No KMS configuration found in S3 config - SSE-KMS will not be available")
-	return nil
-}
-
-// initializeKMSFromJSON loads KMS configuration from JSON format when provided in the same file
-func (iam *IdentityAccessManagement) initializeKMSFromJSON(configContent []byte) error {
-	// Parse as generic JSON and extract optional "kms" block
 	var m map[string]any
-	if err := json.Unmarshal([]byte(strings.TrimSpace(string(configContent))), &m); err != nil {
-		return err
+	if err := json.Unmarshal(configContent, &m); err != nil {
+		// encoding/json's errors quote what they reject, which can be key material. protojson
+		// skips the values of keys it doesn't know without reading their numbers, so after it
+		// accepted the file this is one out of float64 range.
+		var typeErr *json.UnmarshalTypeError
+		if errors.As(err, &typeErr) && typeErr.Type.Kind() == reflect.Float64 {
+			return errors.New("failed to parse S3 config: a number in it is out of float64 range")
+		}
+		return errors.New("failed to parse S3 config")
 	}
-	kmsVal, ok := m["kms"]
-	if !ok {
-		return fmt.Errorf("no KMS section found")
-	}
-
-	// Load KMS configuration directly from the parsed JSON data
-	return kms.LoadKMSFromConfig(kmsVal)
+	return kms.LoadKMSFromConfig(m["kms"])
 }
 
 // SetIAMIntegration sets the IAM integration for advanced authentication and authorization.
@@ -2757,12 +2935,15 @@ func (iam *IdentityAccessManagement) evaluateAttachedIAMPolicies(r *http.Request
 	if isBucketListingRequest(r, action) {
 		resourceObject = ""
 	}
-	resource := buildResourceARN(bucket, resourceObject)
+	s3Action, resource := resolveS3AuthTarget(action, bucket, resourceObject, r)
 	principal := buildPrincipalARN(identity, r)
-	s3Action := ResolveS3Action(r, string(action), bucket, resourceObject)
 	explicitAllow := false
 	conditions := engine.ExtractConditionValuesFromRequest(r)
-	for k, v := range policy_engine.ExtractPrincipalVariables(principal) {
+	addEmptyListPrefix(conditions, r, action)
+	for key, values := range vectorIAMConditions(r) {
+		conditions[key] = values
+	}
+	for k, v := range principalVariables(principal, identity.Claims) {
 		conditions[k] = v
 	}
 
@@ -2966,6 +3147,9 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 		glog.V(3).Infof("VerifyActionPermission called with nil identity for action %s on %s/%s", action, bucket, object)
 		return s3err.ErrAccessDenied
 	}
+	if !identity.allowsPermissionBoundary(r, action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 
 	switch iam.authorizationRoute(r, identity) {
 	case authorizeViaIAMIntegration:
@@ -2984,17 +3168,18 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 			// No matching statement: a native bare Admin grant survives
 			// attaching a policy (issue #11226). Scoped actions are not
 			// consulted because inline policies flatten lossily into Actions.
-			if identity.isAdmin() {
+			if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 				return s3err.ErrNone
 			}
 			return s3err.ErrAccessDenied
 		}
 	case authorizeViaLegacyActions:
-		if !identity.CanDo(action, bucket, object) {
+		grants := &Identity{Name: identity.Name, Actions: identity.Actions}
+		if !grants.CanDo(action, bucket, object) {
 			// The multipart listing routes are gated on ACTION_READ, but a
 			// grant may name the listing operation itself.
 			listing := multipartListingAction(r, action)
-			if listing == "" || !identity.CanDo(listing, bucket, object) {
+			if listing == "" || !grants.CanDo(listing, bucket, object) {
 				return s3err.ErrAccessDenied
 			}
 		}
@@ -3015,7 +3200,7 @@ func (iam *IdentityAccessManagement) VerifyActionPermission(r *http.Request, ide
 func (iam *IdentityAccessManagement) canListBucketsFromOwnerIndex(r *http.Request, identity *Identity) (ok bool, granted []string) {
 	// Fail closed on a nil identity: the scan path filters every bucket out
 	// without dereferencing it, while the index path would need its name.
-	if identity == nil || identity.isAdmin() {
+	if identity == nil || identity.isAdmin() || len(identity.permissionBoundary) > 0 {
 		return false, nil
 	}
 
@@ -3130,8 +3315,35 @@ func objectKeyPolicyRequest(r *http.Request, method, bucket, objectKey, versionI
 	return keyReq
 }
 
+// evaluateBucketPolicy evaluates the bucket policy before the handler reads
+// the object. Read that early, a negated condition on s3:ExistingObjectTag
+// sees no tag and would deny an object whose tag satisfies it, so a Deny is
+// decided again on the tags the object has. The returned request carries
+// those tags to the identity checks, which evaluate the mirrored bucket
+// policy again.
+func (iam *IdentityAccessManagement) evaluateBucketPolicy(bucket, object, action, principal string, r *http.Request, claims map[string]interface{}) (policyReq *http.Request, allowed, evaluated bool, err error) {
+	allowed, evaluated, err = iam.policyEngine.EvaluatePolicy(bucket, object, action, principal, r, claims, nil)
+	if err != nil || !evaluated || allowed || object == "" || object == "/" ||
+		iam.objectEntryForPolicy == nil || !iam.policyEngine.HasExistingObjectTagDeny(bucket) {
+		return r, allowed, evaluated, err
+	}
+	extended, found := servedObjectEntry(r, bucket, object)
+	if !found {
+		extended, found = iam.objectEntryForPolicy(r, bucket, object)
+	}
+	if !found {
+		return r, allowed, evaluated, err
+	}
+	r = r.WithContext(policy_engine.WithExistingObjectTags(r.Context(), extended))
+	allowed, evaluated, err = iam.policyEngine.EvaluatePolicy(bucket, object, action, principal, r, claims, extended)
+	return r, allowed, evaluated, err
+}
+
 func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, identity *Identity, method string, action Action, bucket, objectKey, versionId string) s3err.ErrorCode {
 	if identity == nil {
+		return s3err.ErrAccessDenied
+	}
+	if !identity.allowsPermissionBoundary(r, action, bucket, objectKey) {
 		return s3err.ErrAccessDenied
 	}
 	if identity.isAdmin() {
@@ -3141,8 +3353,14 @@ func (iam *IdentityAccessManagement) authorizeObjectKeyAction(r *http.Request, i
 	keyReq := objectKeyPolicyRequest(r, method, bucket, objectKey, versionId)
 
 	if iam.policyEngine != nil {
+		if iam.primeBucketForIAM != nil {
+			if code := iam.primeBucketForIAM(bucket); code != s3err.ErrNone && code != s3err.ErrNoSuchBucket {
+				return code
+			}
+		}
 		principal := buildPrincipalARN(identity, keyReq)
-		allowed, evaluated, err := iam.policyEngine.EvaluatePolicy(bucket, objectKey, string(action), principal, keyReq, identity.Claims, nil)
+		policyReq, allowed, evaluated, err := iam.evaluateBucketPolicy(bucket, objectKey, string(action), principal, keyReq, identity.Claims)
+		keyReq = policyReq
 		if err != nil {
 			glog.Errorf("policy evaluation failed for %s %s/%s: %v - denying", action, bucket, objectKey, err)
 			return s3err.ErrAccessDenied
@@ -3218,12 +3436,15 @@ func (iam *IdentityAccessManagement) AuthorizeObjectAclWrite(r *http.Request, id
 
 // authorizeWithIAM authorizes requests using the IAM integration policy engine
 func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity *Identity, action Action, bucket string, object string) s3err.ErrorCode {
+	if !identity.allowsPermissionBoundary(r, action, bucket, object) {
+		return s3err.ErrAccessDenied
+	}
 	ctx := r.Context()
 
 	// The evaluation below consults the bucket-policy:<bucket> mirror, so the
 	// bucket's lazy load (which backfills that mirror) must happen first -
 	// nothing earlier on a denied request's path would ever trigger it.
-	if iam.primeBucketForIAM != nil && bucket != "" {
+	if iam.primeBucketForIAM != nil && bucket != "" && !strings.HasPrefix(string(action), "s3vectors:") {
 		iam.primeBucketForIAM(bucket)
 	}
 
@@ -3245,7 +3466,7 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 	// an explicit Deny in an attached policy still wins. This runs before the
 	// auth-path switch so an Admin identity without a session principal or
 	// PrincipalArn is still authorized through its native grant.
-	if identity.isAdmin() {
+	if slices.Contains(identity.Actions, s3_constants.ACTION_ADMIN) {
 		s3Action, resourceArn := resolveS3AuthTarget(action, bucket, object, r)
 		principal := buildPrincipalARN(identity, r)
 		if !iam.isActionExplicitlyDeniedByIAM(r, identity, principal, s3Action, resourceArn) {
@@ -3285,6 +3506,9 @@ func (iam *IdentityAccessManagement) authorizeWithIAM(r *http.Request, identity 
 // AuthorizeAction applies, so the native-permission floor's explicit-deny
 // check evaluates the same action and resource ARN as the policy engine.
 func resolveS3AuthTarget(action Action, bucket, object string, r *http.Request) (s3Action, resourceArn string) {
+	if strings.HasPrefix(string(action), "s3vectors:") {
+		return string(action), bucket
+	}
 	resourceObjectKey := object
 	if isBucketListingRequest(r, action) {
 		resourceObjectKey = ""
@@ -3425,12 +3649,14 @@ func (iam *IdentityAccessManagement) PutGroup(group *iam_pb.Group) error {
 	if len(inlinePolicies) > 0 {
 		iam.resyncIAMManagerPolicies()
 	}
+	iam.revalidateInFlight()
 	return nil
 }
 
 func (iam *IdentityAccessManagement) RemoveGroup(groupName string) {
 	glog.V(1).Infof("IAM: remove group %s", groupName)
 
+	defer iam.revalidateInFlight()
 	iam.m.Lock()
 	defer iam.m.Unlock()
 

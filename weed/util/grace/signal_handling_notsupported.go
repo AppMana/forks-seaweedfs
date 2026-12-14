@@ -7,3 +7,6 @@ func OnInterrupt(fn func()) {
 
 func ExitWithSignalStatus() {
 }
+
+func OnInterruptFirst(fn func()) {
+}

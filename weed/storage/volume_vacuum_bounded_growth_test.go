@@ -40,7 +40,7 @@ func TestVacuumStableLiveDatasetHasBoundedGrowth(t *testing.T) {
 					write(id, byte(cycle)+byte(id))
 				}
 				for id := uint64(17); id <= 32; id++ {
-					if _, err := v.deleteNeedle2(newEmptyNeedle(id)); err != nil {
+					if _, err := v.deleteNeedle2(newEmptyNeedle(id), false); err != nil {
 						t.Fatal(err)
 					}
 				}

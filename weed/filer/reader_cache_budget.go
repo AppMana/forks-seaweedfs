@@ -117,20 +117,30 @@ func (b *ReaderCacheBudget) reserveSelf(s *SingleChunkCacher, size int64) error 
 		return fmt.Errorf("chunk buffer needs %d bytes, exceeding reader cache budget %d; increase the readerCacheSizeMB budget", size, b.limit)
 	}
 	for {
+		// a cancelled download must not evict a chunk for itself
+		if s != nil && s.ctx != nil {
+			if err := s.ctx.Err(); err != nil {
+				return err
+			}
+		}
+
 		b.Lock()
 		if size <= b.limit-b.used {
 			b.used += size
 			b.reservations[s] = size
+			if s != nil && atomic.LoadInt32(&s.pins) > 0 {
+				// a stream pins its download before it reserves, so pinsChanged
+				// missed it, and pinned chunks now hold more of the budget
+				b.signalLocked()
+			}
 			b.Unlock()
 			return nil
 		}
 		// Prefer evicting an unpinned chunk that has already been read (FIFO from
 		// Front). If only unread prefetches are available, evict the newest
-		// (furthest-ahead) unread prefetch from Back, and never let a background
-		// prefetch evict an unread prefetch of the same request scope. A pinned
-		// chunk is taken only by a demand read and only when no download or
-		// read is in flight to free space: then nothing else will, and streams
-		// that each hold a pin would wait on one another forever.
+		// (furthest-ahead) unread prefetch from Back, preferring other scopes.
+		// Fall back to the oldest pinned chunk once pinned chunks alone leave no
+		// room, so abandoned pins cannot block the budget.
 		var victim *SingleChunkCacher
 		var entry *list.Element
 		pinnedVictim := false
@@ -161,40 +171,25 @@ func (b *ReaderCacheBudget) reserveSelf(s *SingleChunkCacher, size int64) error 
 				victim, entry = sameScopeVictim, sameScopeEntry
 			}
 		}
-		if entry == nil && (s == nil || !s.isPrefetch) && len(b.reservations) == b.idle.Len() {
-			// A chunk being read frees itself when its read ends, which wakes
-			// this loop; only when none is can nothing but a pinned chunk free.
-			var pinned *SingleChunkCacher
-			var pinnedEntry *list.Element
-			beingRead := false
+		if entry == nil && (s == nil || !s.isPrefetch) && size > b.limit-b.pinnedLocked() {
 			for e := b.idle.Front(); e != nil; e = e.Next() {
 				c := e.Value.(*SingleChunkCacher)
-				if atomic.LoadInt32(&c.readers) != 0 {
-					beingRead = true
+				if atomic.LoadInt32(&c.readers) == 0 {
+					victim, entry = c, e
+					pinnedVictim = true
 					break
 				}
-				if pinned == nil {
-					pinned, pinnedEntry = c, e
-				}
-			}
-			if !beingRead && pinned != nil {
-				victim, entry = pinned, pinnedEntry
-				pinnedVictim = true
 			}
 		}
 		if entry != nil {
 			b.idle.Remove(entry)
 			delete(b.idleEntries, victim)
 			b.Unlock()
-			if pinnedVictim {
-				victim.parent.remove(victim)
-			} else if !victim.parent.removeUnpinned(victim) {
-				// The victim was pinned between selection and removal: keep it
-				// in the idle list so it becomes evictable again once unpinned,
-				// then retry the selection.
+			if !victim.parent.evictForBudget(victim, pinnedVictim) {
 				b.Lock()
 				if _, ok := b.reservations[victim]; ok && b.idleEntries[victim] == nil {
 					b.idleEntries[victim] = b.idle.PushBack(victim)
+					b.signalLocked()
 				}
 				b.Unlock()
 			}
@@ -206,8 +201,26 @@ func (b *ReaderCacheBudget) reserveSelf(s *SingleChunkCacher, size int64) error 
 		}
 		changed := b.changed
 		b.Unlock()
-		<-changed
+		if s != nil && s.ctx != nil {
+			select {
+			case <-changed:
+			case <-s.ctx.Done():
+				return s.ctx.Err()
+			}
+		} else {
+			<-changed
+		}
 	}
+}
+
+// pinnedLocked sums the reservations of chunks a stream is positioned in.
+func (b *ReaderCacheBudget) pinnedLocked() (n int64) {
+	for s, size := range b.reservations {
+		if atomic.LoadInt32(&s.pins) > 0 {
+			n += size
+		}
+	}
+	return n
 }
 
 // canFit reports whether a whole-chunk buffer of this size can ever be
@@ -273,10 +286,11 @@ func (b *ReaderCacheBudget) tryReserveScratchSelf(n int64) bool {
 		b.idle.Remove(entry)
 		delete(b.idleEntries, victim)
 		b.Unlock()
-		if !victim.parent.removeUnpinned(victim) {
+		if !victim.parent.evictForBudget(victim, false) {
 			b.Lock()
 			if _, ok := b.reservations[victim]; ok && b.idleEntries[victim] == nil {
 				b.idleEntries[victim] = b.idle.PushBack(victim)
+				b.signalLocked()
 			}
 			b.Unlock()
 			return false
@@ -287,8 +301,7 @@ func (b *ReaderCacheBudget) tryReserveScratchSelf(n int64) bool {
 func (b *ReaderCacheBudget) releaseScratchSelf(n int64) {
 	b.Lock()
 	b.used -= n
-	close(b.changed)
-	b.changed = make(chan struct{})
+	b.signalLocked()
 	b.Unlock()
 }
 
@@ -311,8 +324,7 @@ func (b *ReaderCacheBudget) complete(s *SingleChunkCacher) {
 	b.Lock()
 	if _, found := b.reservations[s]; found && b.idleEntries[s] == nil {
 		b.idleEntries[s] = b.idle.PushBack(s)
-		close(b.changed)
-		b.changed = make(chan struct{})
+		b.signalLocked()
 	}
 	b.Unlock()
 	if b.parent != nil {
@@ -333,8 +345,7 @@ func (b *ReaderCacheBudget) releaseSelf(s *SingleChunkCacher) {
 			b.idle.Remove(entry)
 			delete(b.idleEntries, s)
 		}
-		close(b.changed)
-		b.changed = make(chan struct{})
+		b.signalLocked()
 	}
 }
 
@@ -353,10 +364,32 @@ func (b *ReaderCacheBudget) notifyChanged() {
 		return
 	}
 	b.Lock()
-	close(b.changed)
-	b.changed = make(chan struct{})
+	b.signalLocked()
 	b.Unlock()
 	if b.parent != nil {
 		b.parent.notifyChanged()
 	}
+}
+
+// pinsChanged wakes reservations waiting for room when a stream first enters
+// s or the last one leaves it. Whether they wait or evict a pinned chunk
+// depends on which chunks have a stream in them, and a chunk out of the map
+// isn't released when its last stream leaves.
+func (b *ReaderCacheBudget) pinsChanged(s *SingleChunkCacher) {
+	if b == nil {
+		return
+	}
+	b.Lock()
+	if _, found := b.reservations[s]; found {
+		b.signalLocked()
+	}
+	b.Unlock()
+	if b.parent != nil {
+		b.parent.pinsChanged(s)
+	}
+}
+
+func (b *ReaderCacheBudget) signalLocked() {
+	close(b.changed)
+	b.changed = make(chan struct{})
 }

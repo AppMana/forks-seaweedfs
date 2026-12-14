@@ -4,8 +4,10 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"sync/atomic"
 	"time"
 
+	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -38,30 +40,60 @@ func (wfs *WFS) loopFlushDirtyMetadata() {
 	defer ticker.Stop()
 
 	for range ticker.C {
+		if !wfs.beginBackgroundWork() {
+			continue
+		}
 		wfs.flushAllDirtyMetadata()
+		wfs.endBackgroundWork()
 	}
 }
 
 // flushAllDirtyMetadata iterates through all open file handles and flushes
 // metadata for files that have dirty metadata (chunks uploaded but not yet persisted).
 func (wfs *WFS) flushAllDirtyMetadata() {
-	// Collect file handles with dirty metadata under a read lock
-	var dirtyHandles []*FileHandle
+	wfs.forEachOpenHandle(true, func(fh *FileHandle) {
+		if err := wfs.flushFileMetadata(fh); err != nil {
+			glog.Warningf("failed to flush metadata for %s: %v", fh.FullPath(), err)
+		}
+	})
+}
+
+// flushOpenFiles uploads the buffered data of every open file and commits
+// its metadata, as fsync would, so a terminated mount keeps the writes it
+// already acknowledged. Writes are refused from here on, and taking the
+// handle lock once waits out the writes already admitted.
+func (wfs *WFS) flushOpenFiles() bool {
+	wfs.shuttingDown.Store(true)
+	var failed atomic.Bool
+	wfs.forEachOpenHandle(false, func(fh *FileHandle) {
+		wfs.fhLockTable.ReleaseLock(fh.fh, wfs.fhLockTable.AcquireLock("flushOpenFiles", fh.fh, util.ExclusiveLock))
+		if !fh.dirtyMetadata {
+			return
+		}
+		if status := wfs.doFlush(context.Background(), fh, unknownCallerId, unknownCallerId, false, metadataFlushTimeout); status != fuse.OK {
+			failed.Store(true)
+			glog.Warningf("failed to flush open file %s: %v", fh.FullPath(), status)
+		}
+	})
+	return !failed.Load()
+}
+
+func (wfs *WFS) forEachOpenHandle(dirtyOnly bool, fn func(fh *FileHandle)) {
+	var handles []*FileHandle
 	wfs.fhMap.RLock()
 	for _, fh := range wfs.fhMap.inode2fh {
-		if fh.dirtyMetadata {
-			dirtyHandles = append(dirtyHandles, fh)
+		if fh.dirtyMetadata || !dirtyOnly {
+			handles = append(handles, fh)
 		}
 	}
 	wfs.fhMap.RUnlock()
 
-	if len(dirtyHandles) == 0 {
+	if len(handles) == 0 {
 		return
 	}
 
-	glog.V(3).Infof("flushing metadata for %d open files", len(dirtyHandles))
+	glog.V(3).Infof("flushing %d open files", len(handles))
 
-	// Process dirty handles in parallel with limited concurrency
 	var wg sync.WaitGroup
 	concurrency := wfs.option.ConcurrentWriters
 	if concurrency <= 0 {
@@ -69,15 +101,13 @@ func (wfs *WFS) flushAllDirtyMetadata() {
 	}
 	sem := make(chan struct{}, concurrency)
 
-	for _, fh := range dirtyHandles {
+	for _, fh := range handles {
 		wg.Add(1)
 		sem <- struct{}{}
 		go func(handle *FileHandle) {
 			defer wg.Done()
 			defer func() { <-sem }()
-			if err := wfs.flushFileMetadata(handle); err != nil {
-				glog.Warningf("failed to flush metadata for %s: %v", handle.FullPath(), err)
-			}
+			fn(handle)
 		}(fh)
 	}
 	wg.Wait()
@@ -89,24 +119,35 @@ func (wfs *WFS) flushAllDirtyMetadata() {
 //
 // When -dlm is enabled, the distributed lock is already held by the FileHandle
 // from open-for-write through close, so no additional distributed lock is
-// needed here. The local fhLockTable lock below serializes within this mount.
+// needed here. The local locks below serialize within this mount: like a
+// close, the publication waits for a rename of the file in flight and then
+// writes the name the rename left.
 func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
-	// Acquire exclusive lock on the file handle
-	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("flushMetadata", fh.fh, util.ExclusiveLock)
-	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	dir, name := fh.FullPath().DirAndName()
+	fileFullPath, dir, name, release, err := wfs.lockFlushTarget(fh, "flushMetadata", dir, name)
+	if err != nil {
+		return err
+	}
+	defer release()
 
 	// Double-check dirty flag under lock
 	if !fh.dirtyMetadata {
 		return nil
 	}
-
-	fileFullPath := fh.FullPath()
-	dir, name := fileFullPath.DirAndName()
+	// Unlink marks under this lock; publishing would recreate the name.
+	if fh.isDeleted {
+		return nil
+	}
 
 	glog.V(4).Infof("flushFileMetadata %s fh %d", fileFullPath, fh.fh)
 
 	if fh.GetEntry() == nil {
 		return nil
+	}
+	if fh.linkRefresh != nil {
+		if err := wfs.adoptStoredLink(context.Background(), fh, fileFullPath, fh.linkRefresh); err != nil {
+			return err
+		}
 	}
 
 	// Snapshot the current chunk list. Async uploader goroutines call
@@ -137,17 +178,19 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	manifestChunks, nonManifestChunks := filer.SeparateManifestChunks(snapshotChunks)
 
 	// Compact chunks to remove fully overlapped ones
-	compactedChunks, _, err := filer.CompactFileChunks(context.Background(), wfs.LookupFn(), nonManifestChunks)
+	compactedChunks, covered, err := filer.CompactFileChunks(context.Background(), wfs.LookupFn(), nonManifestChunks)
 	if err != nil {
 		return fmt.Errorf("compact chunks of %s: %w", fileFullPath, err)
 	}
 
 	// Try to create manifest chunks for large files
 	// no chunk deleter here: a failed fold reports the blobs it saved
-	compactedChunks, manifestErr := filer.MaybeManifestize(wfs.saveDataAsChunk(fileFullPath), nil, compactedChunks)
+	unfolded := compactedChunks
+	compactedChunks, manifestErr := wfs.maybeManifestize(fileFullPath, compactedChunks)
 	if manifestErr != nil {
 		glog.V(0).Infof("flushFileMetadata MaybeManifestize: %v", manifestErr)
 	}
+	fold := newChunkFold(unfolded, compactedChunks)
 
 	processedPrefix := append(compactedChunks, manifestChunks...)
 
@@ -177,11 +220,22 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 	// Snapshot with local ids before the request mapping mutates the clone:
 	// on ack this becomes the handle's base, judged against future events.
 	baseSnapshot := proto.Clone(requestEntry).(*filer_pb.Entry)
+	requestEntry.Chunks = append(requestEntry.Chunks, fh.unpublishedChunks(covered, requestEntry.Chunks)...)
 	wfs.mapPbIdFromLocalToFiler(request.Entry)
 
-	resp, err := wfs.streamCreateEntry(context.Background(), request)
+	resp, merged, err := wfs.createContentEntry(context.Background(), fh, request, baseSnapshot, true, &contentPublication{}, fold)
 	if err != nil {
+		fold.revert(fh)
 		return err
+	}
+	if merged != nil {
+		// Install what the filer stored, which becomes the base: it may have
+		// folded the merged chunks the request sent unfolded.
+		merged = wfs.ackedBase(resp, merged)
+		fh.rebaseEntry(merged, requestEntry)
+		baseSnapshot = merged
+	} else {
+		fh.installStoredChunks(wfs.ackedBase(resp, baseSnapshot), baseSnapshot)
 	}
 
 	event := resp.GetMetadataEvent()
@@ -191,7 +245,7 @@ func (wfs *WFS) flushFileMetadata(fh *FileHandle) error {
 			event.TsNs = ackVersionTsNs(resp)
 		}
 	}
-	fh.setAuthoritativeBase(baseSnapshot)
+	fh.setAuthoritativeBase(wfs.ackedBase(resp, baseSnapshot))
 	fh.advanceEntryVersion(ackVersionTsNs(resp), resp.GetLogSignature())
 	if applyErr := wfs.applyLocalMetadataEvent(context.Background(), event); applyErr != nil {
 		glog.Warningf("flushFileMetadata %s: best-effort metadata apply failed: %v", fileFullPath, applyErr)

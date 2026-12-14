@@ -17,6 +17,7 @@ import (
 
 var signalChan chan os.Signal
 var interruptHooks = make([]func(), 0)
+var firstInterruptHooks = make([]func(), 0)
 var interruptHookLock sync.RWMutex
 var reloadHooks = make([]func(), 0)
 var reloadHookLock sync.RWMutex
@@ -46,15 +47,7 @@ func init() {
 				}
 				reloadHookLock.RUnlock()
 			} else {
-				interruptHookLock.RLock()
-				// Execute hooks in reverse registration order (LIFO/defer-style) so
-				// later-started services shut down before the services they depend on.
-				for i := len(interruptHooks) - 1; i >= 0; i-- {
-					hook := interruptHooks[i]
-					glog.V(4).Infof("exec interrupt hook func name:%s", GetFunctionName(hook))
-					hook()
-				}
-				interruptHookLock.RUnlock()
+				runInterruptHooks()
 				if exitWithSignalStatus.Load() {
 					fmt.Fprintf(os.Stderr, "terminated by %v\n", s)
 					if sig, ok := s.(syscall.Signal); ok {
@@ -66,6 +59,22 @@ func init() {
 			}
 		}
 	}()
+}
+
+// runInterruptHooks runs the OnInterruptFirst hooks in registration order,
+// then the OnInterrupt hooks in reverse registration order (LIFO/defer-style)
+// so later-started services shut down before the services they depend on.
+func runInterruptHooks() {
+	interruptHookLock.RLock()
+	defer interruptHookLock.RUnlock()
+	for _, hook := range firstInterruptHooks {
+		hook()
+	}
+	for i := len(interruptHooks) - 1; i >= 0; i-- {
+		hook := interruptHooks[i]
+		glog.V(4).Infof("exec interrupt hook func name:%s", GetFunctionName(hook))
+		hook()
+	}
 }
 
 func OnReload(fn func()) {
@@ -89,4 +98,12 @@ func OnInterrupt(fn func()) {
 // 128+signal, as a shell reports a process killed by it, instead of 0.
 func ExitWithSignalStatus() {
 	exitWithSignalStatus.Store(true)
+}
+
+// OnInterruptFirst registers fn to run before every OnInterrupt hook,
+// whenever those were registered.
+func OnInterruptFirst(fn func()) {
+	interruptHookLock.Lock()
+	defer interruptHookLock.Unlock()
+	firstInterruptHooks = append(firstInterruptHooks, fn)
 }

@@ -2,6 +2,7 @@ package filer
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"fmt"
 	"io"
@@ -44,6 +45,9 @@ func loadJwtConfig() {
 
 // JwtForVolumeServer generates a JWT token for volume server read operations if jwt.signing.read is configured
 func JwtForVolumeServer(fileId string) string {
+	if token, ok := security.VolumeReadToken(context.Background(), fileId); ok {
+		return token
+	}
 	loadJwtConfigOnce.Do(loadJwtConfig)
 	if len(jwtSigningReadKey) == 0 {
 		return ""
@@ -372,17 +376,36 @@ func writeZero(w io.Writer, size int64) (err error) {
 }
 
 // ----------------  ChunkStreamReader ----------------------------------
+
+// A reader buffers recently fetched chunks, not just the last one: readers
+// consumed through io.SectionReader (e.g. parallel multipart uploads) keep a
+// handful of part-sized windows hot at once, and a single shared buffer would
+// refetch a whole chunk on nearly every ReadAt. The bounds cap the memory of
+// tiny chunks as well as the total buffered bytes.
+const maxBufferedChunks = 16
+const maxBufferedChunkBytes = 128 << 20
+
+type bufferedChunk struct {
+	offset int64
+	data   []byte
+}
+
 type ChunkStreamReader struct {
-	head         *Interval[*ChunkView]
-	chunkView    *Interval[*ChunkView]
-	totalSize    int64
-	logicOffset  int64
-	buffer       []byte
-	bufferOffset int64
-	bufferLock   sync.Mutex
-	chunk        string
-	lookupFileId wdclient.LookupFileIdFunctionType
-	sourceErr    error
+	// bounds the chunk lookups and fetches, as it bounded resolving the chunks
+	ctx               context.Context
+	head              *Interval[*ChunkView]
+	chunkView         *Interval[*ChunkView]
+	totalSize         int64
+	logicOffset       int64
+	buffer            []byte
+	bufferOffset      int64
+	bufferLock        sync.Mutex
+	chunk             string
+	chunkBuffers      map[int64]*list.Element
+	chunkBuffersLru   *list.List
+	chunkBuffersBytes int64
+	lookupFileId      wdclient.LookupFileIdFunctionType
+	sourceErr         error
 }
 
 var _ = io.ReadSeeker(&ChunkStreamReader{})
@@ -397,6 +420,7 @@ func doNewChunkStreamReader(ctx context.Context, lookupFileIdFn wdclient.LookupF
 	chunkViews, err := ViewFromChunks(ctx, lookupFileIdFn, chunks, 0, math.MaxInt64)
 	if err != nil {
 		return &ChunkStreamReader{
+			ctx:          ctx,
 			lookupFileId: lookupFileIdFn,
 			sourceErr:    err,
 		}
@@ -409,6 +433,7 @@ func doNewChunkStreamReader(ctx context.Context, lookupFileIdFn wdclient.LookupF
 	}
 
 	return &ChunkStreamReader{
+		ctx:          ctx,
 		head:         chunkViews.Front(),
 		chunkView:    chunkViews.Front(),
 		lookupFileId: lookupFileIdFn,
@@ -527,7 +552,19 @@ func (c *ChunkStreamReader) prepareBufferFor(offset int64) (err error) {
 }
 
 func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
-	urlStrings, err := c.lookupFileId(context.Background(), chunkView.FileId)
+	if elem, ok := c.chunkBuffers[chunkView.ViewOffset]; ok {
+		buffered := elem.Value.(*bufferedChunk)
+		c.chunkBuffersLru.MoveToFront(elem)
+		c.buffer = buffered.data
+		c.bufferOffset = buffered.offset
+		c.chunk = chunkView.FileId
+		return nil
+	}
+	ctx := c.ctx
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	urlStrings, err := c.lookupFileId(ctx, chunkView.FileId)
 	if err != nil {
 		glog.V(1).Infof("operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return c.rememberSourceError(err)
@@ -538,7 +575,7 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	var shouldRetry bool
 	jwt := ChunkReadJwt(urlStrings, chunkView.FileId)
 	for _, urlString := range urlStrings {
-		shouldRetry, err = util_http.ReadUrlAsStream(context.Background(), util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
+		shouldRetry, err = util_http.ReadUrlAsStream(ctx, util_http.AppendQueryParameter(urlString, "readDeleted", "true"), jwt, chunkView.CipherKey, chunkView.IsGzipped, chunkView.IsFullChunk(), chunkView.OffsetInChunk, int(chunkView.ViewSize), func(data []byte) {
 			buffer.Write(data)
 		})
 		if !shouldRetry {
@@ -557,10 +594,31 @@ func (c *ChunkStreamReader) fetchChunkToBuffer(chunkView *ChunkView) error {
 	c.buffer = buffer.Bytes()
 	c.bufferOffset = chunkView.ViewOffset
 	c.chunk = chunkView.FileId
+	c.rememberBufferedChunk(chunkView.ViewOffset, c.buffer)
 
 	// glog.V(0).Infof("fetched %s [%d,%d)", chunkView.FileId, chunkView.ViewOffset, chunkView.ViewOffset+int64(chunkView.ViewSize))
 
 	return nil
+}
+
+// rememberBufferedChunk caches a fetched chunk by its view offset and evicts
+// the least recently used ones past the bounds. The chunk just inserted always
+// survives eviction so the read that fetched it can proceed.
+func (c *ChunkStreamReader) rememberBufferedChunk(offset int64, data []byte) {
+	if c.chunkBuffers == nil {
+		c.chunkBuffers = make(map[int64]*list.Element)
+		c.chunkBuffersLru = list.New()
+	}
+	c.chunkBuffers[offset] = c.chunkBuffersLru.PushFront(&bufferedChunk{offset: offset, data: data})
+	c.chunkBuffersBytes += int64(len(data))
+	for c.chunkBuffersLru.Len() > 1 &&
+		(c.chunkBuffersLru.Len() > maxBufferedChunks || c.chunkBuffersBytes > maxBufferedChunkBytes) {
+		back := c.chunkBuffersLru.Back()
+		evicted := back.Value.(*bufferedChunk)
+		c.chunkBuffersLru.Remove(back)
+		delete(c.chunkBuffers, evicted.offset)
+		c.chunkBuffersBytes -= int64(len(evicted.data))
+	}
 }
 
 func (c *ChunkStreamReader) rememberSourceError(err error) error {
@@ -589,6 +647,9 @@ func (c *ChunkStreamReader) Close() error {
 	c.bufferLock.Lock()
 	defer c.bufferLock.Unlock()
 	c.buffer = nil
+	c.chunkBuffers = nil
+	c.chunkBuffersLru = nil
+	c.chunkBuffersBytes = 0
 	c.head = nil
 	c.chunkView = nil
 	return nil

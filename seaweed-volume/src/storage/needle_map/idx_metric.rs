@@ -99,12 +99,12 @@ pub(super) fn metrics_from_idx<R: Read + Seek>(
             let entry = &buf[i * NEEDLE_MAP_ENTRY_SIZE..(i + 1) * NEEDLE_MAP_ENTRY_SIZE];
             let (key, offset, size) = idx_entry_from_bytes(entry);
             metric.maybe_set_max_needle_end(offset, size, version);
+            metric.maybe_set_max_file_key(key);
             let superseded = seen.test_and_add(key.into());
             if offset.is_zero() || size.is_deleted() {
                 // Tombstone: reserves no bytes, only marks the key as seen.
                 continue;
             }
-            metric.maybe_set_max_file_key(key);
             metric.file_count.fetch_add(1, Ordering::Relaxed);
             metric
                 .file_byte_count
@@ -155,5 +155,53 @@ mod tests {
             })
             .count();
         assert!(false_positives < 500, "false positives: {false_positives}");
+    }
+
+    #[test]
+    fn test_tombstone_only_key_raises_max_file_key() {
+        let mut idx = Vec::new();
+        for (key, offset, size) in [
+            (1u64, Offset::from_actual_offset(8), Size(100)),
+            (2, Offset::from_actual_offset(136), Size(100)),
+            (3, Offset::default(), Size(-1)),
+        ] {
+            let mut entry = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+            idx_entry_to_bytes(&mut entry, NeedleId(key), offset, size);
+            idx.extend_from_slice(&entry);
+        }
+        let metric = metrics_from_idx(&mut std::io::Cursor::new(&idx), Version(3)).unwrap();
+        assert_eq!(metric.max_file_key.load(Ordering::Relaxed), 3);
+        assert_eq!(metric.file_count.load(Ordering::Relaxed), 2);
+    }
+
+    // The deleted count rebuilt from an .idx is an estimate: an index of
+    // unique keys, with no overwrite and no tombstone, still reports a
+    // deletion once the bloom filter yields a false positive. VolumeCopy
+    // therefore cannot demand that a fresh load's deleted count equal the
+    // source's (check_copy_counts in server/grpc_server.rs).
+    #[test]
+    fn test_unique_keys_can_still_report_a_deletion() {
+        let mut idx = Vec::new();
+        let mut first_drift = None;
+        for n in 1u64..=2000 {
+            let mut entry = [0u8; NEEDLE_MAP_ENTRY_SIZE];
+            idx_entry_to_bytes(
+                &mut entry,
+                NeedleId(n),
+                Offset::from_actual_offset(n as i64 * 128),
+                Size(100),
+            );
+            idx.extend_from_slice(&entry);
+            let metric = metrics_from_idx(&mut std::io::Cursor::new(&idx), Version(3)).unwrap();
+            assert_eq!(metric.file_count.load(Ordering::Relaxed), n as i64);
+            if metric.deletion_count.load(Ordering::Relaxed) > 0 {
+                first_drift = Some(n);
+                break;
+            }
+        }
+        assert!(
+            first_drift.is_some(),
+            "expected a bloom false positive to count a deletion among 2000 unique keys"
+        );
     }
 }

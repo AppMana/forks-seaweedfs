@@ -76,7 +76,7 @@ func (c *commandS3BucketEmptyFolders) Do(args []string, commandEnv *CommandEnv, 
 	keep := bucketCommand.Bool("keep", false, "keep empty folders")
 	remove := bucketCommand.Bool("remove", false, "remove empty implicit folders once their last entry is deleted")
 	if err = bucketCommand.Parse(args); err != nil {
-		return nil
+		return err
 	}
 
 	if *bucketName == "" {

@@ -74,7 +74,7 @@ func legacyMultipartBody(t *testing.T, boundary string, data []byte, opt UploadO
 	h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": "file", "filename": opt.Filename}))
 	h.Set("Idempotency-Key", opt.UploadUrl)
 	mimeType := opt.MimeType
-	if mimeType == "" {
+	if mimeType == "" && !opt.IsReplication {
 		mimeType = mime.TypeByExtension(strings.ToLower(filepath.Ext(opt.Filename)))
 	}
 	if mimeType != "" {

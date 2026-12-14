@@ -45,6 +45,7 @@ const (
 	S3_ACTION_UPLOAD_PART_COPY       = "s3:UploadPartCopy"
 	S3_ACTION_LIST_PARTS             = "s3:ListMultipartUploadParts"
 	S3_ACTION_LIST_MULTIPART_UPLOADS = "s3:ListBucketMultipartUploads"
+	S3_ACTION_GET_INCOMPLETE_UPLOAD  = "s3:GetIncompleteUpload"
 
 	// Bucket operations
 	S3_ACTION_CREATE_BUCKET        = "s3:CreateBucket"
@@ -87,6 +88,10 @@ const (
 	S3_ACTION_GET_BUCKET_NOTIFICATION = "s3:GetBucketNotification"
 	S3_ACTION_PUT_BUCKET_NOTIFICATION = "s3:PutBucketNotification"
 
+	// Bucket transfer acceleration
+	S3_ACTION_GET_BUCKET_ACCELERATE = "s3:GetAccelerateConfiguration"
+	S3_ACTION_PUT_BUCKET_ACCELERATE = "s3:PutAccelerateConfiguration"
+
 	// Bucket object lock operations
 	S3_ACTION_GET_BUCKET_OBJECT_LOCK = "s3:GetBucketObjectLockConfiguration"
 	S3_ACTION_PUT_BUCKET_OBJECT_LOCK = "s3:PutBucketObjectLockConfiguration"
@@ -109,6 +114,9 @@ const (
 	// Note: DELETE uses s3:PutBucketOwnershipControls, matching AWS
 	S3_ACTION_GET_BUCKET_OWNERSHIP_CONTROLS = "s3:GetBucketOwnershipControls"
 	S3_ACTION_PUT_BUCKET_OWNERSHIP_CONTROLS = "s3:PutBucketOwnershipControls"
+
+	S3_ACTION_GET_BUCKET_DEFAULT_STORAGE_CLASS = "s3:GetBucketDefaultStorageClass"
+	S3_ACTION_PUT_BUCKET_DEFAULT_STORAGE_CLASS = "s3:PutBucketDefaultStorageClass"
 
 	// SeaweedFS extension: bucket quota operations
 	// PUT /{bucket}?seaweedfs-quota and GET /{bucket}?seaweedfs-quota

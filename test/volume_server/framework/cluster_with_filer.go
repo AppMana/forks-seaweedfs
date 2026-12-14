@@ -84,7 +84,7 @@ func startFilerBinaryForCluster(t testing.TB, baseCluster *Cluster, config, bina
 
 	if err = baseCluster.waitForTCP(net.JoinHostPort("127.0.0.1", strconv.Itoa(filerGrpcPort))); err != nil {
 		filerLogTail := baseCluster.tailLog(logName)
-		stopProcess(filerCmd)
+		stopProcess(t, "filer", filerCmd)
 		t.Fatalf("wait for filer grpc readiness: %v\nfiler log tail:\n%s", err, filerLogTail)
 	}
 
@@ -100,7 +100,7 @@ func startFilerBinaryForCluster(t testing.TB, baseCluster *Cluster, config, bina
 
 // StopFiler leaves the master, volume bytes and external store untouched.
 func (c *ClusterWithFiler) StopFiler() {
-	stopProcess(c.filerCmd)
+	stopProcess(c.testingTB, "filer", c.filerCmd)
 	c.filerCmd = nil
 }
 

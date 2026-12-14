@@ -102,7 +102,7 @@ var cmdBenchmark = &Command{
     http://localhost:9333/vol/grow?collection=benchmark&count=5
 
   After benchmarking, you can clean up the written data by deleting the benchmark collection
-    http://localhost:9333/col/delete?collection=benchmark
+    curl -X DELETE "http://localhost:9333/col/delete?collection=benchmark"
 
   `,
 }
@@ -240,7 +240,7 @@ func writeFiles(idChan chan int, fileIdLineChan chan string, s *stat) {
 				if isSecure {
 					jwtAuthorization = operation.LookupJwt(context.Background(), b.masterClient.GetMaster(context.Background()), b.grpcDialOption, df.fp.Fid)
 				}
-				if e := util_http.Delete(fmt.Sprintf("http://%s/%s", df.fp.Server, df.fp.Fid), string(jwtAuthorization)); e == nil {
+				if e := util_http.Delete(context.Background(), fmt.Sprintf("http://%s/%s", df.fp.Server, df.fp.Fid), string(jwtAuthorization)); e == nil {
 					s.completed++
 				} else {
 					s.failed++

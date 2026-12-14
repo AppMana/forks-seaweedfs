@@ -100,7 +100,7 @@ func (a *winfspFS) updateWindowsMetadata(path string, update func(*filer_pb.Entr
 		a.wfs.rememberRemovedDir(ino, entry)
 		return 0
 	}
-	return toWinErrno(a.wfs.saveEntry(fullPath, entry))
+	return toWinErrno(a.wfs.saveEntry(fullPath, entry, false))
 }
 
 func (a *winfspFS) getattrWindowsFlags(ino uint64, st *cgofuse.Stat_t) int {

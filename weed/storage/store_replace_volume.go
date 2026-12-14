@@ -94,7 +94,7 @@ func (s *Store) ReplaceVolume(vid needle.VolumeId, collection string, location *
 			os.Remove(filepath.Dir(backup))
 		}
 		if oldCollection != nil {
-			if mountErr := s.mountVolume(vid, oldCollection); mountErr != nil {
+			if mountErr := s.mountVolume(vid, oldCollection, true); mountErr != nil {
 				glog.Errorf("volume %d: remount replaced replica: %v", vid, mountErr)
 			}
 		}
@@ -136,7 +136,7 @@ func (s *Store) ReplaceVolume(vid needle.VolumeId, collection string, location *
 		restore()
 		return fmt.Errorf("volume %d: remove .note: %w", vid, err)
 	}
-	if err = s.mountVolume(vid, &collection, validators...); err != nil {
+	if err = s.mountVolume(vid, &collection, true, validators...); err != nil {
 		restore()
 		return err
 	}

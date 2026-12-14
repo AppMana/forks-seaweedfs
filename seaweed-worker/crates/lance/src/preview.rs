@@ -10,21 +10,19 @@ use async_trait::async_trait;
 use futures::TryStreamExt;
 use seaweed_worker_core::{Preview, PreviewProvider};
 
-use crate::catalog::NamespaceClient;
-use crate::dataset::{self, FallbackOptions};
+use std::sync::Arc;
+
+use crate::admin_cluster::AdminCluster;
+use crate::dataset;
 use crate::jobs::FORMAT;
 
 pub struct LancePreview {
-    namespace_url: String,
-    fallback: FallbackOptions,
+    cluster: Arc<AdminCluster>,
 }
 
 impl LancePreview {
-    pub fn new(namespace_url: String, fallback: FallbackOptions) -> Self {
-        Self {
-            namespace_url,
-            fallback,
-        }
+    pub fn new(cluster: Arc<AdminCluster>) -> Self {
+        Self { cluster }
     }
 }
 
@@ -35,8 +33,8 @@ impl PreviewProvider for LancePreview {
     }
 
     async fn preview(&self, object_id: &[String], row_limit: usize) -> Result<Preview> {
-        let client = NamespaceClient::new(self.namespace_url.clone()).with_fallback(&self.fallback);
-        let table = dataset::open(&client, object_id, &self.fallback).await?;
+        let client = self.cluster.client()?;
+        let table = dataset::open(&client, object_id, &self.cluster.storage()?).await?;
 
         let total_rows = table.dataset.count_rows(None).await.unwrap_or(0) as i64;
         let mut scanner = table.dataset.scan();

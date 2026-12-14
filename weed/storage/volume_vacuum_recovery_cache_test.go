@@ -36,7 +36,7 @@ func TestReconcileAfterBothRenamesInvalidatesOldLevelDB(t *testing.T) {
 		}
 		want = n.Data
 	}
-	if _, err := v.deleteNeedle2(newEmptyNeedle(1)); err != nil {
+	if _, err := v.deleteNeedle2(newEmptyNeedle(1), false); err != nil {
 		t.Fatal(err)
 	}
 	if err := v.CompactByIndex(nil); err != nil {

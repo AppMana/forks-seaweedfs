@@ -122,14 +122,13 @@ func (store *RocksDBStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 	dir, name := fullpath.DirAndName()
 	key := genKey(dir, name)
 	data, err := store.db.Get(store.ro, key)
-
-	if data == nil || !data.Exists() {
-		return nil, filer_pb.ErrNotFound
+	if err != nil {
+		return nil, fmt.Errorf("get %s : %v", fullpath, err)
 	}
 	defer data.Free()
 
-	if err != nil {
-		return nil, fmt.Errorf("get %s : %v", fullpath, err)
+	if !data.Exists() {
+		return nil, filer_pb.ErrNotFound
 	}
 
 	entry = &filer.Entry{
@@ -197,13 +196,6 @@ func enumerate(iter *gorocksdb.Iterator, prefix, lastKey []byte, includeLastKey 
 	i := int64(0)
 	for iter.Valid() {
 
-		if limit > 0 {
-			i++
-			if i > limit {
-				break
-			}
-		}
-
 		key := iter.Key().Data()
 
 		if !bytes.HasPrefix(key, prefix) {
@@ -218,6 +210,13 @@ func enumerate(iter *gorocksdb.Iterator, prefix, lastKey []byte, includeLastKey 
 		if fileName == startFileName && !includeLastKey {
 			iter.Next()
 			continue
+		}
+
+		if limit > 0 {
+			i++
+			if i > limit {
+				break
+			}
 		}
 
 		ret := fn(key, iter.Value().Data())
@@ -251,7 +250,7 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 	defer ro.Destroy()
 	ro.SetFillCache(false)
 
-	var callbackErr error
+	var callbackErr, decodeErr error
 	iter := store.db.NewIterator(ro)
 	defer iter.Close()
 	err = enumerate(iter, directoryPrefix, lastFileStart, includeStartFile, limit, startFileName, func(key, value []byte) bool {
@@ -265,9 +264,8 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		lastFileName = fileName
 
 		// println("list", entry.FullPath, "chunks", len(entry.GetChunks()))
-		if decodeErr := entry.DecodeAttributesAndChunks(value); decodeErr != nil {
-			err = decodeErr
-			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, err)
+		if decodeErr = entry.DecodeAttributesAndChunks(value); decodeErr != nil {
+			glog.V(0).InfofCtx(ctx, "list %s : %v", entry.FullPath, decodeErr)
 			return false
 		}
 
@@ -292,6 +290,9 @@ func (store *RocksDBStore) ListDirectoryPrefixedEntries(ctx context.Context, dir
 		)
 	}
 
+	if decodeErr != nil {
+		err = decodeErr
+	}
 	if err != nil {
 		return lastFileName, fmt.Errorf("prefix list %s : %v", dirPath, err)
 	}
@@ -321,7 +322,7 @@ func getNameFromKey(key []byte) string {
 
 // hash directory, and use last byte for partitioning
 func hashToBytes(dir string) []byte {
-	h := md5.New()
+	h := weed_util.NewMd5()
 	io.WriteString(h, dir)
 
 	b := h.Sum(nil)

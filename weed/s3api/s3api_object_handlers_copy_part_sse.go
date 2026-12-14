@@ -2,13 +2,13 @@ package s3api
 
 import (
 	"context"
-	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"sort"
 	"strconv"
 
@@ -20,6 +20,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 // errCopySourceSSEUnsupported is returned by openSourcePlaintextReader when
@@ -129,7 +130,7 @@ func (r *readCloserAdapter) Close() error {
 // with the source's key — producing deterministic byte corruption on GET (#8908).
 //
 // Returns errCopySourceSSEUnsupported when the source's SSE type is not yet
-// implemented in this slow path (SSE-KMS, SSE-C). Callers should map that
+// implemented in this slow path (SSE-C). Callers should map that
 // sentinel to a 501 NotImplemented S3 response rather than collapsing it to
 // 500 InternalError, so clients can distinguish "we will not handle this
 // shape" from "the server failed".
@@ -150,7 +151,7 @@ func (s3a *S3ApiServer) openSourcePlaintextReader(
 	case s3_constants.SSETypeS3:
 		return s3a.openSSES3SourcePlaintextReader(ctx, srcEntry, startOffset, sliceLen)
 	case s3_constants.SSETypeKMS:
-		return nil, fmt.Errorf("%w: UploadPartCopy from SSE-KMS source", errCopySourceSSEUnsupported)
+		return s3a.openSSEKMSSourcePlaintextReader(ctx, srcEntry, startOffset, sliceLen)
 	case s3_constants.SSETypeC:
 		return nil, fmt.Errorf("%w: UploadPartCopy from SSE-C source", errCopySourceSSEUnsupported)
 	default:
@@ -188,11 +189,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 	}
 
 	if hasPerChunkSSE {
-		sortedChunks := make([]*filer_pb.FileChunk, len(chunks))
-		copy(sortedChunks, chunks)
-		sort.Slice(sortedChunks, func(i, j int) bool {
-			return sortedChunks[i].GetOffset() < sortedChunks[j].GetOffset()
-		})
+		sortedChunks, skip := sourceChunksFrom(chunks, startOffset)
 		decReader, err := buildMultipartSSES3Reader(
 			sortedChunks,
 			GetSSES3KeyManager(),
@@ -209,7 +206,7 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 		if rc, ok := decReader.(io.Closer); ok {
 			closer = rc
 		}
-		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, startOffset, sliceLen)
+		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, skip, sliceLen)
 	}
 
 	// Legacy single-part fallback: entry-level SeaweedFSSSES3Key + entry IV.
@@ -240,6 +237,75 @@ func (s3a *S3ApiServer) openSSES3SourcePlaintextReader(
 		rc = &readCloserAdapter{Reader: dec, closer: encStream}
 	}
 	return applyRange(rc, startOffset, sliceLen)
+}
+
+// openSSEKMSSourcePlaintextReader decrypts an SSE-KMS source the way GET does:
+// chunks carrying their own SSE-KMS metadata (single-part puts, multipart
+// parts, copies) each decrypt with it, and a source without any falls back to
+// the entry-level key.
+func (s3a *S3ApiServer) openSSEKMSSourcePlaintextReader(
+	ctx context.Context,
+	srcEntry *filer_pb.Entry,
+	startOffset, sliceLen int64,
+) (io.ReadCloser, error) {
+	hasPerChunkSSE := slices.ContainsFunc(srcEntry.GetChunks(), func(c *filer_pb.FileChunk) bool {
+		return c.GetSseType() == filer_pb.SSEType_SSE_KMS && len(c.GetSseMetadata()) > 0
+	})
+	if hasPerChunkSSE {
+		chunks, skip := sourceChunksFrom(srcEntry.GetChunks(), startOffset)
+		if slices.ContainsFunc(chunks, func(c *filer_pb.FileChunk) bool {
+			return c.GetSseType() != filer_pb.SSEType_SSE_KMS && c.GetSseType() != filer_pb.SSEType_NONE
+		}) {
+			return nil, fmt.Errorf("SSE-KMS source holds chunks under another SSE type")
+		}
+		decReader, err := buildMultipartSSEKMSReader(chunks, func(c *filer_pb.FileChunk) (io.ReadCloser, error) {
+			return s3a.createEncryptedChunkReader(ctx, c)
+		})
+		if err != nil {
+			return nil, fmt.Errorf("build SSE-KMS source reader: %w", err)
+		}
+		var closer io.Closer
+		if rc, ok := decReader.(io.Closer); ok {
+			closer = rc
+		}
+		return applyRange(&readCloserAdapter{Reader: decReader, closer: closer}, skip, sliceLen)
+	}
+
+	keyData := srcEntry.Extended[s3_constants.SeaweedFSSSEKMSKey]
+	if len(keyData) == 0 {
+		return nil, fmt.Errorf("SSE-KMS source has no per-chunk metadata and no entry-level SSE-KMS key")
+	}
+	sseKMSKey, err := DeserializeSSEKMSMetadata(keyData)
+	if err != nil {
+		return nil, fmt.Errorf("deserialize entry-level SSE-KMS key: %w", err)
+	}
+	encStream, err := s3a.getEncryptedStreamFromVolumes(ctx, srcEntry, 0, int64(filer.FileSize(srcEntry)))
+	if err != nil {
+		return nil, fmt.Errorf("open ciphertext source: %w", err)
+	}
+	dec, err := CreateSSEKMSDecryptedReader(encStream, sseKMSKey)
+	if err != nil {
+		encStream.Close()
+		return nil, fmt.Errorf("create SSE-KMS decrypted reader: %w", err)
+	}
+	return applyRange(&readCloserAdapter{Reader: dec, closer: encStream}, startOffset, sliceLen)
+}
+
+// sourceChunksFrom returns the chunks, by offset, from the one holding offset
+// on, and how far into it offset falls. Every chunk decrypts on its own, so a
+// part copied from deep in a large source doesn't have to fetch and decrypt
+// all the chunks before it.
+func sourceChunksFrom(chunks []*filer_pb.FileChunk, offset int64) ([]*filer_pb.FileChunk, int64) {
+	sorted := slices.Clone(chunks)
+	sort.Slice(sorted, func(i, j int) bool {
+		return sorted[i].GetOffset() < sorted[j].GetOffset()
+	})
+	for i, c := range sorted {
+		if c.GetOffset()+int64(c.GetSize()) > offset {
+			return sorted[i:], max(offset-c.GetOffset(), 0)
+		}
+	}
+	return nil, 0
 }
 
 // applyRange skips startOffset bytes from src and limits the result to
@@ -286,7 +352,8 @@ func (s3a *S3ApiServer) applyDestSSEHeadersToCopyRequest(
 
 		var encryptionContext map[string]string
 		if cb, ok := uploadEntry.Extended[s3_constants.SeaweedFSSSEKMSEncryptionContext]; ok {
-			if err := json.Unmarshal(cb, &encryptionContext); err != nil {
+			var err error
+			if encryptionContext, err = parseEncryptionContext(string(cb)); err != nil {
 				glog.Errorf("UploadPartCopy: failed to parse SSE-KMS context for upload %s: %v", uploadID, err)
 				encryptionContext = nil
 			}
@@ -374,7 +441,7 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	uploadEntry *filer_pb.Entry,
 ) (etag string, sseMetadata SSEResponseMetadata, errCode s3err.ErrorCode) {
 	if endOffset < startOffset && !uploadEntryHasChecksum(uploadEntry) {
-		tag, code := s3a.writeEmptyCopyPart(dstBucket, uploadID, partID)
+		tag, code := s3a.writeEmptyCopyPart(dstBucket, dstObject, uploadID, partID)
 		return tag, SSEResponseMetadata{}, code
 	}
 	sliceLen := int64(0)
@@ -386,13 +453,13 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	if err != nil {
 		glog.Errorf("UploadPartCopy: open source plaintext reader: %v", err)
 		// Distinguish "we will not handle this shape" (501) from "the server
-		// failed" (500). SSE-KMS / SSE-C source support in this slow path is
-		// staged work; the explicit error lets clients see it as a feature
-		// gap rather than a server fault.
+		// failed" (500). SSE-C source support in this slow path is staged
+		// work; the explicit error lets clients see it as a feature gap
+		// rather than a server fault.
 		if errors.Is(err, errCopySourceSSEUnsupported) {
 			return "", SSEResponseMetadata{}, s3err.ErrNotImplemented
 		}
-		return "", SSEResponseMetadata{}, s3err.ErrInternalError
+		return "", SSEResponseMetadata{}, MapKMSErrorToS3Error(err)
 	}
 	defer srcReader.Close()
 
@@ -404,7 +471,7 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 	applyDestChecksumHeaderToCopyRequest(cloned, uploadEntry)
 
 	filePath := s3a.genPartUploadPath(dstBucket, uploadID, partID)
-	tag, code, putSSE := s3a.putToFiler(withMultipartPart(cloned), filePath, srcReader, dstBucket, "", partID, 0, nil, false, s3a.toFilerPath(dstBucket, dstObject))
+	tag, code, putSSE := s3a.putToFiler(withMultipartPart(cloned, s3a.uploadFiler(dstBucket, dstObject)), filePath, srcReader, dstBucket, "", partID, 0, nil, false, s3a.toFilerPath(dstBucket, dstObject))
 	if code != s3err.ErrNone {
 		return "", SSEResponseMetadata{}, code
 	}
@@ -413,26 +480,23 @@ func (s3a *S3ApiServer) copyObjectPartViaReencryption(
 
 // writeEmptyCopyPart writes a 0-byte part entry for an empty UploadPartCopy
 // range, mirroring the legacy fast path's handling of endOffset < startOffset.
-func (s3a *S3ApiServer) writeEmptyCopyPart(dstBucket, uploadID string, partID int) (string, s3err.ErrorCode) {
+func (s3a *S3ApiServer) writeEmptyCopyPart(dstBucket, dstObject, uploadID string, partID int) (string, s3err.ErrorCode) {
 	uploadDir, partName := s3a.copyPartLocation(dstBucket, uploadID, partID)
-	if exists, _ := s3a.exists(uploadDir, partName, false); exists {
-		if err := s3a.rm(context.Background(), uploadDir, partName, false, false); err != nil {
-			return "", s3err.ErrInternalError
-		}
-	}
-	const emptyMD5Hex = "d41d8cd98f00b204e9800998ecf8427e"
-	if err := s3a.mkFile(uploadDir, partName, nil, func(e *filer_pb.Entry) {
+	upload := s3a.uploadFiler(dstBucket, dstObject)
+	emptyMd5 := util.Md5(nil)
+	emptyETag := fmt.Sprintf("%x", emptyMd5)
+	if err := upload.mkFile(uploadDir, partName, nil, func(e *filer_pb.Entry) {
 		if e.Attributes == nil {
 			e.Attributes = &filer_pb.FuseAttributes{}
 		}
 		e.Attributes.FileSize = 0
-		e.Attributes.Md5 = md5.New().Sum(nil)
+		e.Attributes.Md5 = emptyMd5
 		if e.Extended == nil {
 			e.Extended = map[string][]byte{}
 		}
-		e.Extended[s3_constants.ExtETagKey] = []byte(emptyMD5Hex)
+		e.Extended[s3_constants.ExtETagKey] = []byte(emptyETag)
 	}); err != nil {
 		return "", s3err.ErrInternalError
 	}
-	return emptyMD5Hex, s3err.ErrNone
+	return emptyETag, s3err.ErrNone
 }

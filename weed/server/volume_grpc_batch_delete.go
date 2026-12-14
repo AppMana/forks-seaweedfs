@@ -10,6 +10,8 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
+	"github.com/seaweedfs/seaweedfs/weed/storage/types"
+	"github.com/seaweedfs/seaweedfs/weed/topology"
 )
 
 func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.BatchDeleteRequest) (*volume_server_pb.BatchDeleteResponse, error) {
@@ -24,6 +26,7 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 	}
 
 	now := uint64(time.Now().Unix())
+	replicaErrs := make(map[needle.VolumeId]error)
 
 	for _, fid := range req.FileIds {
 		vid, id_cookie, err := operation.ParseFileId(fid)
@@ -37,8 +40,9 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 
 		n := new(needle.Needle)
 		volumeId, _ := needle.NewVolumeId(vid)
+		var fidCookie types.Cookie
 		if req.SkipCookieCheck {
-			n.Id, _, err = needle.ParseNeedleIdCookie(id_cookie)
+			n.Id, fidCookie, err = needle.ParseNeedleIdCookie(id_cookie)
 			if err != nil {
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
@@ -56,6 +60,16 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 			}
 		}
 
+		if !req.SkipReplicaCheck {
+			if err := vs.checkDeleteReplicas(volumeId, replicaErrs); err != nil {
+				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
+					FileId: fid,
+					Status: http.StatusServiceUnavailable,
+					Error:  err.Error(),
+				})
+				continue
+			}
+		}
 		ecVolume, isEcVolume := vs.store.FindEcVolume(volumeId)
 		if !req.SkipCookieCheck {
 			cookie := n.Cookie
@@ -99,7 +113,11 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 
 		n.LastModified = now
 		if !isEcVolume {
-			if size, err := vs.store.DeleteVolumeNeedle(volumeId, n); err != nil {
+			if req.SkipCookieCheck {
+				// the delete cancels in-flight writes carrying this cookie
+				n.Cookie = fidCookie
+			}
+			if size, err := vs.store.DeleteVolumeNeedle(volumeId, n, req.Fsync); err != nil {
 				resp.Results = append(resp.Results, &volume_server_pb.DeleteResult{
 					FileId: fid,
 					Status: http.StatusInternalServerError,
@@ -144,4 +162,19 @@ func (vs *VolumeServer) BatchDelete(ctx context.Context, req *volume_server_pb.B
 
 	return resp, nil
 
+}
+
+// checkDeleteReplicas refuses a delete the master cannot route to every
+// replica, as the HTTP delete path does, so an offline replica does not keep
+// the needle once it returns.
+func (vs *VolumeServer) checkDeleteReplicas(volumeId needle.VolumeId, checked map[needle.VolumeId]error) error {
+	if err, found := checked[volumeId]; found {
+		return err
+	}
+	var err error
+	if v := vs.store.GetVolume(volumeId); v != nil && v.ReplicaPlacement.GetCopyCount() > 1 {
+		_, err = topology.GetRemoteReplications(vs.store, vs.grpcDialOption, volumeId, vs.GetMaster)
+	}
+	checked[volumeId] = err
+	return err
 }

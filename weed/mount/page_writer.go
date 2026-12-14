@@ -20,10 +20,6 @@ type PageWriter struct {
 	lastWriteTsNs atomic.Int64
 }
 
-var (
-	_ = page_writer.DirtyPages(&PageWriter{})
-)
-
 func newPageWriter(fh *FileHandle, chunkSize int64) *PageWriter {
 	pw := &PageWriter{
 		fh:            fh,
@@ -34,9 +30,11 @@ func newPageWriter(fh *FileHandle, chunkSize int64) *PageWriter {
 	return pw
 }
 
-func (pw *PageWriter) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) error {
+// AddPage returns how many leading bytes of data it buffered; on error those
+// bytes stay buffered.
+func (pw *PageWriter) AddPage(offset int64, data []byte, isSequential bool, tsNs int64) (buffered int64, err error) {
 	if len(data) == 0 {
-		return nil
+		return 0, nil
 	}
 	// Chunk conflict resolution uses timestamps, not append order. A client
 	// with a slow clock must still supersede the chunks it has already seen.
@@ -46,14 +44,14 @@ func (pw *PageWriter) AddPage(offset int64, data []byte, isSequential bool, tsNs
 		var err error
 		floor, err = pw.fh.entryChunkGroup.WriteTimestampFloor()
 		if err != nil {
-			return fmt.Errorf("resolve write timestamp floor: %w", err)
+			return 0, fmt.Errorf("resolve write timestamp floor: %w", err)
 		}
 	}
 	for {
 		previous := pw.lastWriteTsNs.Load()
 		minimum := max(floor, previous)
 		if minimum == math.MaxInt64 {
-			return fmt.Errorf("chunk write timestamp exhausted")
+			return 0, fmt.Errorf("chunk write timestamp exhausted")
 		}
 		next := max(tsNs, minimum+1)
 		if pw.lastWriteTsNs.CompareAndSwap(previous, next) {
@@ -67,16 +65,18 @@ func (pw *PageWriter) AddPage(offset int64, data []byte, isSequential bool, tsNs
 	chunkIndex := offset / pw.chunkSize
 	for i := chunkIndex; len(data) > 0; i++ {
 		writeSize := min(int64(len(data)), (i+1)*pw.chunkSize-offset)
-		if err := pw.addToOneChunk(i, offset, data[:writeSize], isSequential, tsNs); err != nil {
-			return err
+		n, err := pw.addToOneChunk(i, offset, data[:writeSize], isSequential, tsNs)
+		buffered += int64(n)
+		if err != nil {
+			return buffered, err
 		}
 		offset += writeSize
 		data = data[writeSize:]
 	}
-	return nil
+	return buffered, nil
 }
 
-func (pw *PageWriter) addToOneChunk(chunkIndex, offset int64, data []byte, isSequential bool, tsNs int64) error {
+func (pw *PageWriter) addToOneChunk(chunkIndex, offset int64, data []byte, isSequential bool, tsNs int64) (int, error) {
 	return pw.randomWriter.AddPage(offset, data, isSequential, tsNs)
 }
 
@@ -88,14 +88,24 @@ func (pw *PageWriter) HasWrites() bool {
 	return pw.randomWriter.HasWrites()
 }
 
-func (pw *PageWriter) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (maxStop int64) {
+func (pw *PageWriter) HasPendingUploads() bool {
+	return pw.randomWriter.HasPendingUploads()
+}
+
+func (pw *PageWriter) ReadDirtyDataAt(data []byte, offset int64, tsNs int64) (maxStop int64, err error) {
 	glog.V(4).Infof("ReadDirtyDataAt %v [%d, %d)", pw.fh.inode, offset, offset+int64(len(data)))
 
 	chunkIndex := offset / pw.chunkSize
 	for i := chunkIndex; len(data) > 0; i++ {
 		readSize := min(int64(len(data)), (i+1)*pw.chunkSize-offset)
 
-		maxStop = pw.randomWriter.ReadDirtyDataAt(data[:readSize], offset, tsNs)
+		// keep the furthest stop across chunks; a clean chunk later in the
+		// range returns 0 and must not hide dirty data read from earlier ones
+		chunkStop, err := pw.randomWriter.ReadDirtyDataAt(data[:readSize], offset, tsNs)
+		if err != nil {
+			return maxStop, err
+		}
+		maxStop = max(maxStop, chunkStop)
 
 		offset += readSize
 		data = data[readSize:]

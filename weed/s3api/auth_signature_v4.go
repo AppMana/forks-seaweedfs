@@ -25,7 +25,7 @@ import (
 	"crypto/subtle"
 	"encoding/base64"
 	"encoding/hex"
-	"io"
+	"errors"
 	"net"
 	"net/http"
 	"net/url"
@@ -46,15 +46,14 @@ import (
 )
 
 func (iam *IdentityAccessManagement) reqSignatureV4Verify(r *http.Request) (*Identity, s3err.ErrorCode) {
-	switch {
-	case isRequestSignatureV4(r):
-		identity, _, errCode := iam.doesSignatureMatch(r)
-		return identity, errCode
-	case isRequestPresignedSignatureV4(r):
-		identity, _, errCode := iam.doesPresignedSignatureMatch(r)
+	if !isRequestSignatureV4(r) && !isRequestPresignedSignatureV4(r) {
+		return nil, s3err.ErrAccessDenied
+	}
+	identity, _, _, authInfo, errCode := iam.verifyV4Signature(r, false)
+	if errCode != s3err.ErrNone {
 		return identity, errCode
 	}
-	return nil, s3err.ErrAccessDenied
+	return identity, bindSignedPayload(r, authInfo.HashedPayload)
 }
 
 // Constants specific to this file
@@ -74,22 +73,19 @@ func streamHashRequestBody(r *http.Request, sizeLimit int64) (string, error) {
 		return emptySHA256, nil
 	}
 
-	limitedReader := io.LimitReader(r.Body, sizeLimit)
-	hasher := sha256.New()
-	var bodyBuffer bytes.Buffer
-
-	// Use io.Copy with an io.MultiWriter to hash and buffer the body simultaneously.
-	if _, err := io.Copy(io.MultiWriter(hasher, &bodyBuffer), limitedReader); err != nil {
+	body, err := readRequestBody(r, sizeLimit)
+	if err != nil {
 		return "", err
 	}
 
-	r.Body = io.NopCloser(bytes.NewReader(bodyBuffer.Bytes()))
+	(&signedPayloadBody{data: bytes.NewReader(body)}).wrap(&r.Body)
 
-	if bodyBuffer.Len() == 0 {
+	if len(body) == 0 {
 		return emptySHA256, nil
 	}
 
-	return hex.EncodeToString(hasher.Sum(nil)), nil
+	sum := sha256.Sum256(body)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 // getContentSha256Cksum retrieves the "x-amz-content-sha256" header value.
@@ -329,7 +325,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		return nil, nil, "", nil, errCode
 	}
 
-	// 5a. Reject requests that carry x-amz-* headers outside of SignedHeaders.
+	// 5a. Reject requests with headers that require signing outside of SignedHeaders.
 	// Without this check a presigned-URL holder can inject unsigned headers
 	// (x-amz-tagging, x-amz-acl, x-amz-meta-*, x-amz-storage-class, x-amz-object-lock-*,
 	// x-amz-server-side-encryption*, etc.) that downstream handlers still persist.
@@ -339,6 +335,10 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 
 	// 6. Get the query string for the canonical request
 	queryStr := getCanonicalQueryString(r, authInfo.IsPresigned)
+
+	if errCode = refuseFips140ShortSecret(r.Context(), s3err.RemoteIP(r), identity, cred); errCode != s3err.ErrNone {
+		return nil, nil, "", nil, errCode
+	}
 
 	// 7. Define a closure for the core verification logic to avoid repetition
 	verify := func(urlPath string) (string, s3err.ErrorCode) {
@@ -374,35 +374,29 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 	if trustedPeer {
 		forwardedPrefix = r.Header.Get("X-Forwarded-Prefix")
 	}
+	// 9. Candidate paths: the escaped path as sent, then the decoded path that
+	// an S3 client encodes once when signing; each with the forwarded prefix first.
+	signaturePaths := []string{pathForSignature}
+	if decodedPath, decodeErr := url.PathUnescape(pathForSignature); decodeErr == nil && decodedPath != pathForSignature {
+		signaturePaths = append(signaturePaths, decodedPath)
+	}
+	if forwardedPrefix != "" {
+		prefixedPaths := make([]string, 0, 2*len(signaturePaths))
+		for _, p := range signaturePaths {
+			prefixedPaths = append(prefixedPaths, buildPathWithForwardedPrefix(forwardedPrefix, p))
+		}
+		signaturePaths = append(prefixedPaths, signaturePaths...)
+	}
 	var matchedHost string
+hostCandidates:
 	for i, hostCandidate := range extractHostHeaderCandidates(r, iam.externalHost) {
 		if i > 0 && !replaceSignedHostHeader(extractedSignedHeaders, hostCandidate) {
 			break
 		}
-
-		// 9. Verify with the X-Forwarded-Prefix path first
-		if forwardedPrefix != "" {
-			cleanedPath := buildPathWithForwardedPrefix(forwardedPrefix, pathForSignature)
-			calculatedSignature, errCode = verify(cleanedPath)
-			if errCode == s3err.ErrNone {
+		for _, p := range signaturePaths {
+			if calculatedSignature, errCode = verify(p); errCode == s3err.ErrNone {
 				matchedHost = hostCandidate
-				break
-			}
-		}
-
-		// 10. Verify with the original path
-		calculatedSignature, errCode = verify(pathForSignature)
-		if errCode == s3err.ErrNone {
-			matchedHost = hostCandidate
-			break
-		}
-
-		// 11. Retry with decoded path if signature used raw path encoding
-		if decodedPath, decodeErr := url.PathUnescape(pathForSignature); decodeErr == nil && decodedPath != pathForSignature {
-			calculatedSignature, errCode = verify(decodedPath)
-			if errCode == s3err.ErrNone {
-				matchedHost = hostCandidate
-				break
+				break hostCandidates
 			}
 		}
 	}
@@ -412,6 +406,7 @@ func (iam *IdentityAccessManagement) verifyV4Signature(r *http.Request, shouldCh
 		// catalog's vended sessions name it (never a key re-read from the request).
 		// Recorded before the retarget check so that refusal names it too.
 		s3_constants.RecordAccessKeyId(r.Context(), cred.AccessKey)
+		s3_constants.RecordCredentialExpiration(r.Context(), cred.Expiration)
 		if found {
 			s3_constants.RecordStoredAccessKeyId(r.Context(), cred.AccessKey, cred.SecretKey)
 		}
@@ -540,6 +535,20 @@ func (iam *IdentityAccessManagement) validateSTSSessionToken(r *http.Request, se
 	for k, v := range sessionInfo.RequestContext {
 		claims[k] = v
 	}
+	// Token attributes reach the request context; only the bearer path asserts trusted issuers.
+	delete(claims, "seaweed:oidc-issuers")
+	// The session's user is the one it was issued to, never a claim the
+	// identity provider forwarded.
+	if sessionInfo.ExternalUserId != "" {
+		claims["aws:username"] = sessionInfo.ExternalUserId
+	} else {
+		delete(claims, "aws:username")
+	}
+	if sessionInfo.ParentUser != "" {
+		claims["aws:userid"] = sessionInfo.ParentUser
+	} else {
+		delete(claims, "aws:userid")
+	}
 
 	// Key the principal on the OIDC subject so a session resolves to the same
 	// identity on the SigV4 and JWT paths (see s3_iam_middleware.go); fall back to
@@ -605,18 +614,24 @@ func (iam *IdentityAccessManagement) vendedSessionKeyLive(owner, accessKey, fing
 // calculateAndVerifySignature contains the core logic for creating the canonical request,
 // string-to-sign, and comparing the final signature.
 func calculateAndVerifySignature(secretKey, method, urlPath, queryStr string, extractedSignedHeaders http.Header, authInfo *v4AuthInfo) (string, s3err.ErrorCode) {
-	canonicalRequest := getCanonicalRequest(extractedSignedHeaders, authInfo.HashedPayload, queryStr, urlPath, method)
-	stringToSign := getStringToSign(canonicalRequest, authInfo.Date, authInfo.Scope)
 	signingKey := getSigningKey(secretKey, authInfo.Date.Format(yyyymmdd), authInfo.Region, authInfo.Service)
-	newSignature := getSignature(signingKey, stringToSign)
-
-	if !compareSignatureV4(newSignature, authInfo.Signature) {
-		glog.V(4).Infof("Signature mismatch. Details:\n- CanonicalRequest: %q\n- StringToSign: %q\n- Calculated: %s, Provided: %s",
-			canonicalRequest, stringToSign, newSignature, authInfo.Signature)
-		return "", s3err.ErrSignatureDoesNotMatch
+	var canonicalRequest, stringToSign, newSignature string
+	for i, trim := range signV4HeaderValueTrims {
+		cr := getCanonicalRequest(extractedSignedHeaders, authInfo.HashedPayload, queryStr, urlPath, method, trim)
+		if i > 0 && cr == canonicalRequest {
+			continue // same canonical request, same signature
+		}
+		canonicalRequest = cr
+		stringToSign = getStringToSign(canonicalRequest, authInfo.Date, authInfo.Scope)
+		newSignature = getSignature(signingKey, stringToSign)
+		if compareSignatureV4(newSignature, authInfo.Signature) {
+			return newSignature, s3err.ErrNone
+		}
 	}
 
-	return newSignature, s3err.ErrNone
+	glog.V(4).Infof("Signature mismatch. Details:\n- CanonicalRequest: %q\n- StringToSign: %q\n- Calculated: %s, Provided: %s",
+		canonicalRequest, stringToSign, newSignature, authInfo.Signature)
+	return "", s3err.ErrSignatureDoesNotMatch
 }
 
 func extractV4AuthInfo(r *http.Request) (*v4AuthInfo, s3err.ErrorCode) {
@@ -661,8 +676,12 @@ func extractV4AuthInfoFromHeader(r *http.Request) (*v4AuthInfo, s3err.ErrorCode)
 
 	hashedPayload := getContentSha256Cksum(r)
 	if signV4Values.Credential.scope.service != "s3" && hashedPayload == emptySHA256 && r.Body != nil {
+		sizeLimit := s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit)
 		var hashErr error
-		hashedPayload, hashErr = streamHashRequestBody(r, iamRequestBodyLimit)
+		hashedPayload, hashErr = streamHashRequestBody(r, sizeLimit)
+		if errors.Is(hashErr, errRequestBodyTooLarge) {
+			return nil, s3err.ErrEntityTooLarge
+		}
 		if hashErr != nil {
 			return nil, s3err.ErrInternalError
 		}
@@ -911,6 +930,10 @@ func (iam *IdentityAccessManagement) doesPolicySignatureV4Match(ctx context.Cont
 		return nil, s3err.ErrAccessDenied
 	}
 
+	if errCode := refuseFips140ShortSecret(ctx, "", identity, cred); errCode != s3err.ErrNone {
+		return nil, errCode
+	}
+
 	// Get signing key.
 	signingKey := getSigningKey(cred.SecretKey, credHeader.scope.date.Format(yyyymmdd), credHeader.scope.region, credHeader.scope.service)
 
@@ -957,8 +980,8 @@ var presignedUnsignedSSECHeaders = map[string]struct{}{
 	strings.ToLower(s3_constants.AmzCopySourceServerSideEncryptionCustomerKeyMD5): {},
 }
 
-// verifySignedHeadersCoverage rejects requests that carry x-amz-* headers
-// outside of the SignedHeaders list. AWS SigV4 requires every x-amz-* header
+// verifySignedHeadersCoverage checks x-amz-* headers and the vector search
+// mode header against SignedHeaders. AWS SigV4 requires every x-amz-* header
 // present in the request to be covered by the signature; without this check a
 // presigned-URL holder can add unsigned headers (ACL, tagging, storage class,
 // user metadata, encryption options, object lock) that the server still
@@ -970,7 +993,7 @@ func verifySignedHeadersCoverage(r *http.Request, signedHeaders []string, isPres
 	}
 	for name := range r.Header {
 		lower := strings.ToLower(name)
-		if !strings.HasPrefix(lower, "x-amz-") {
+		if !strings.HasPrefix(lower, "x-amz-") && lower != s3_constants.SeaweedFSVectorSearchMode {
 			continue
 		}
 		if _, ok := signedSet[lower]; ok {
@@ -1125,19 +1148,29 @@ func bucketFromVirtualHost(host, domainConfig string) (string, bool) {
 	if domainConfig == "" {
 		return "", false
 	}
-	h := host
+	host = strings.ToLower(host)
+	hostWithoutPort := host
 	if hh, _, err := net.SplitHostPort(host); err == nil {
-		h = hh
+		hostWithoutPort = hh
 	}
-	h = strings.ToLower(h)
+	// The router matches a domain that names a port against the full host:port.
+	hostFor := func(domain string) string {
+		if strings.Contains(domain, ":") {
+			return host
+		}
+		return hostWithoutPort
+	}
 	pathStyleDomains, virtualHostDomains := classifyDomainNames(strings.Split(domainConfig, ","))
 	for _, domain := range pathStyleDomains {
-		if h == strings.ToLower(strings.TrimSpace(domain)) {
+		domain = strings.ToLower(strings.TrimSpace(domain))
+		if hostFor(domain) == domain {
 			return "", false
 		}
 	}
 	for _, domain := range virtualHostDomains {
-		suffix := "." + strings.ToLower(strings.TrimSpace(domain))
+		domain = strings.ToLower(strings.TrimSpace(domain))
+		h := hostFor(domain)
+		suffix := "." + domain
 		if strings.HasSuffix(h, suffix) {
 			bucket := h[:len(h)-len(suffix)]
 			if bucket != "" {
@@ -1198,14 +1231,14 @@ func getScope(t time.Time, region string, service string) string {
 //	<CanonicalHeaders>\n
 //	<SignedHeaders>\n
 //	<HashedPayload>
-func getCanonicalRequest(extractedSignedHeaders http.Header, payload, queryStr, urlPath, method string) string {
+func getCanonicalRequest(extractedSignedHeaders http.Header, payload, queryStr, urlPath, method string, trim func(string) string) string {
 	rawQuery := strings.Replace(queryStr, "+", "%20", -1)
 	encodedPath := encodePath(urlPath)
 	canonicalRequest := strings.Join([]string{
 		method,
 		encodedPath,
 		rawQuery,
-		getCanonicalHeaders(extractedSignedHeaders),
+		getCanonicalHeaders(extractedSignedHeaders, trim),
 		getSignedHeaders(extractedSignedHeaders),
 		payload,
 	}, "\n")
@@ -1243,7 +1276,7 @@ func getSigningKey(secretKey string, time string, region string, service string)
 }
 
 // getCanonicalHeaders generate a list of request headers with their values
-func getCanonicalHeaders(signedHeaders http.Header) string {
+func getCanonicalHeaders(signedHeaders http.Header, trim func(string) string) string {
 	var headers []string
 	vals := make(http.Header)
 	for k, vv := range signedHeaders {
@@ -1262,18 +1295,32 @@ func getCanonicalHeaders(signedHeaders http.Header) string {
 			if idx > 0 {
 				buf.WriteByte(',')
 			}
-			buf.WriteString(signV4TrimAll(v))
+			buf.WriteString(trim(v))
 		}
 		buf.WriteByte('\n')
 	}
 	return buf.String()
 }
 
-// signV4TrimAll trims leading and trailing spaces from each string in the slice, and trims sequential spaces.
+// SigV4 clients disagree on Trimall for whitespace other than the ASCII space,
+// so a signature is checked against each client's form in turn.
+var signV4HeaderValueTrims = []func(string) string{signV4TrimAll, signV4TrimAllASCIIWhitespace, signV4TrimAllWhitespace}
+
+// signV4TrimAll compresses sequential ASCII spaces in a header value to one and
+// trims leading and trailing whitespace, as the AWS SDK for Go v2 does.
 func signV4TrimAll(input string) string {
-	// Compress adjacent spaces (a space is determined by
-	// unicode.IsSpace() internally here) to a single space and trim
-	// leading and trailing spaces.
+	return strings.TrimSpace(strings.Join(strings.FieldsFunc(input, func(r rune) bool { return r == ' ' }), " "))
+}
+
+// signV4TrimAllASCIIWhitespace turns every run of spaces and tabs into a single
+// space and keeps other whitespace, as the AWS SDK for Java does.
+func signV4TrimAllASCIIWhitespace(input string) string {
+	return strings.Join(strings.FieldsFunc(input, func(r rune) bool { return r == ' ' || r == '\t' }), " ")
+}
+
+// signV4TrimAllWhitespace turns every run of whitespace into a single space and
+// trims the edges, as botocore does.
+func signV4TrimAllWhitespace(input string) string {
 	return strings.Join(strings.Fields(input), " ")
 }
 

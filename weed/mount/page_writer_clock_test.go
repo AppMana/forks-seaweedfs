@@ -19,7 +19,7 @@ type timestampRecordingPages struct {
 	timestamps []int64
 }
 
-func (r *timestampRecordingPages) AddPage(offset int64, data []byte, sequential bool, ts int64) error {
+func (r *timestampRecordingPages) AddPage(offset int64, data []byte, sequential bool, ts int64) (int, error) {
 	r.timestamps = append(r.timestamps, ts)
 	return r.DirtyPages.AddPage(offset, data, sequential, ts)
 }
@@ -63,7 +63,7 @@ func TestPageWriterRejectsTimestampExhaustion(t *testing.T) {
 	defer group.Close()
 	// No backing writer: touching it instead of rejecting would panic.
 	pw := &PageWriter{fh: &FileHandle{entryChunkGroup: group}, chunkSize: 1024}
-	if err := pw.AddPage(0, []byte("new!"), false, 1); err == nil {
+	if _, err := pw.AddPage(0, []byte("new!"), false, 1); err == nil {
 		t.Fatal("acknowledged a write whose timestamp would overflow")
 	}
 }

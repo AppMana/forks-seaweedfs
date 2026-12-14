@@ -58,6 +58,10 @@ func (s3a *S3ApiServer) RenameObjectHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, s3err.ErrAccessDenied)
 		return
 	}
+	if errCode := s3a.checkVersionFileWrite(bucket, dstObject, "RenameObjectHandler"); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
 	// A trailing slash names a directory, and renaming one would move a whole
 	// subtree rather than an object.
 	if strings.HasSuffix(dstObject, "/") {
@@ -457,7 +461,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 	dstPath := util.FullPath(s3a.toFilerPath(bucket, dstObject))
 	dstDir, dstName := dstPath.DirAndName()
 
-	chunks, err := s3a.copyChunks(context.Background(), srcEntry, string(dstPath))
+	chunks, err := s3a.copyChunksWithContext(context.Background(), srcEntry, string(dstPath))
 	if err != nil {
 		glog.Errorf("RenameObject %s: copy chunks of %s: %v", bucket, srcObject, err)
 		return s3err.ErrInternalError
@@ -468,7 +472,7 @@ func (s3a *S3ApiServer) renameKeyHoldingNestedKeys(bucket, srcObject, dstObject 
 		entry.Chunks = chunks
 	}); err != nil {
 		glog.Errorf("RenameObject %s: write %s: %v", bucket, dstObject, err)
-		s3a.deleteOrphanedChunks(chunks)
+		s3a.deleteOrphanedChunks(context.Background(), chunks)
 		return filerErrorToS3Error(err)
 	}
 

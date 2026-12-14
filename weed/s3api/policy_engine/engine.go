@@ -1,6 +1,7 @@
 package policy_engine
 
 import (
+	"context"
 	"fmt"
 	"maps"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
+	"github.com/seaweedfs/seaweedfs/weed/util/wildcard"
 )
 
 // PolicyEvaluationResult represents the result of policy evaluation
@@ -109,6 +111,30 @@ func (engine *PolicyEngine) HasPolicyForBucket(bucketName string) bool {
 	return exists
 }
 
+// HasExistingObjectTagDeny reports whether the bucket policy has a Deny
+// statement conditioned on s3:ExistingObjectTag/<key>.
+func (engine *PolicyEngine) HasExistingObjectTagDeny(bucketName string) bool {
+	engine.mutex.RLock()
+	context, exists := engine.contexts[bucketName]
+	engine.mutex.RUnlock()
+	if !exists {
+		return false
+	}
+	for _, stmt := range context.policy.Statements {
+		if stmt.Statement.Effect != PolicyEffectDeny {
+			continue
+		}
+		for _, conditionMap := range stmt.Statement.Condition {
+			for key := range conditionMap {
+				if strings.HasPrefix(key, ExistingObjectTagPrefix) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // EvaluatePolicy evaluates a policy for the given arguments
 func (engine *PolicyEngine) EvaluatePolicy(bucketName string, args *PolicyEvaluationArgs) PolicyEvaluationResult {
 	engine.mutex.RLock()
@@ -156,9 +182,9 @@ func (engine *PolicyEngine) evaluateCompiledPolicy(policy *CompiledPolicy, args 
 
 // matchesDynamicPatterns checks if a value matches any of the dynamic patterns after variable substitution
 func (engine *PolicyEngine) matchesDynamicPatterns(patterns []string, value string, args *PolicyEvaluationArgs) bool {
+	expand := func(v string) string { return SubstituteVariables(v, args.Conditions, args.Claims) }
 	for _, pattern := range patterns {
-		substituted := SubstituteVariables(pattern, args.Conditions, args.Claims)
-		if FastMatchesWildcard(substituted, value) {
+		if wildcard.MatchesExpandedWildcard(pattern, PolicyVariableRegex, expand, value, false) {
 			return true
 		}
 	}
@@ -404,14 +430,9 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 			vars["aws:username"] = []string{roleName}
 		}
 	case "assumed-role":
+		// The last segment is the session name, which the caller chose, so it
+		// names no user.
 		vars["aws:principaltype"] = []string{"AssumedRole"}
-		// For assumed roles: assumed-role/RoleName/SessionName or assumed-role/path/to/RoleName/SessionName
-		// The session name is always the last segment
-		if len(resourceParts) >= 3 {
-			sessionName := resourceParts[len(resourceParts)-1]
-			vars["aws:username"] = []string{sessionName}
-			vars["aws:userid"] = []string{sessionName}
-		}
 	}
 
 	// Note: principaltype is already set correctly in the switch above based on resource type
@@ -421,34 +442,8 @@ func ExtractPrincipalVariables(principal string) map[string][]string {
 
 // ExtractConditionValuesFromRequest extracts condition values from HTTP request
 func (engine *PolicyEngine) ExtractConditionValuesFromRequest(r *http.Request) map[string][]string {
-	values := make(map[string][]string)
-
-	// AWS condition keys
+	values := RequestConditionValues(r)
 	values["aws:SourceIp"] = []string{engine.extractSourceIP(r)}
-	values["aws:SecureTransport"] = []string{fmt.Sprintf("%t", r.TLS != nil)}
-	// Use AWS standard condition key for current time
-	values["aws:CurrentTime"] = []string{time.Now().Format(time.RFC3339)}
-	// Keep RequestTime for backward compatibility
-	values["aws:RequestTime"] = []string{time.Now().Format(time.RFC3339)}
-
-	// S3 specific condition keys
-	if userAgent := r.Header.Get("User-Agent"); userAgent != "" {
-		values["aws:UserAgent"] = []string{userAgent}
-	}
-
-	if referer := r.Header.Get("Referer"); referer != "" {
-		values["aws:Referer"] = []string{referer}
-	}
-
-	// Note: s3:ExistingObjectTag/<key> conditions are evaluated using objectEntry
-	// passed to EvaluatePolicy, not extracted from the request.
-
-	if tags := requestObjectTags(r); len(tags) > 0 {
-		for key, value := range tags {
-			values[RequestObjectTagPrefix+key] = []string{value}
-		}
-		values[RequestObjectTagKeys] = slices.Sorted(maps.Keys(tags))
-	}
 
 	// S3 bucket-level conditions
 	if delimiter := r.URL.Query().Get("delimiter"); delimiter != "" {
@@ -459,8 +454,70 @@ func (engine *PolicyEngine) ExtractConditionValuesFromRequest(r *http.Request) m
 		values["s3:prefix"] = []string{prefix}
 	}
 
-	if maxKeys := r.URL.Query().Get("max-keys"); maxKeys != "" {
+	// Multipart listings use max-uploads, so max-keys cannot constrain them.
+	if maxKeys := r.URL.Query().Get("max-keys"); maxKeys != "" && !r.URL.Query().Has("uploads") {
 		values["s3:max-keys"] = []string{maxKeys}
+	}
+
+	return values
+}
+
+type requestTimeKey struct{}
+
+// WithRequestTime makes aws:CurrentTime and aws:RequestTime read t instead of
+// the current time, so a request checked again while it runs is judged as of
+// when it was admitted.
+func WithRequestTime(ctx context.Context, t time.Time) context.Context {
+	return context.WithValue(ctx, requestTimeKey{}, t)
+}
+
+type existingObjectTagsKey struct{}
+
+// WithExistingObjectTags makes RequestConditionValues report the tags held in
+// an object entry's extended attributes as s3:ExistingObjectTag/<key>.
+func WithExistingObjectTags(ctx context.Context, extended map[string][]byte) context.Context {
+	return context.WithValue(ctx, existingObjectTagsKey{}, extended)
+}
+
+// RequestConditionValues returns the condition keys read from the request
+// itself, leaving out aws:SourceIp and the bucket-listing keys, which depend
+// on the caller's proxy and listing handling.
+func RequestConditionValues(r *http.Request) map[string][]string {
+	values := make(map[string][]string)
+
+	now := time.Now()
+	if t, ok := r.Context().Value(requestTimeKey{}).(time.Time); ok {
+		now = t
+	}
+	// AWS condition keys
+	values["aws:SecureTransport"] = []string{fmt.Sprintf("%t", r.TLS != nil)}
+	// Use AWS standard condition key for current time
+	values["aws:CurrentTime"] = []string{now.Format(time.RFC3339)}
+	// Keep RequestTime for backward compatibility
+	values["aws:RequestTime"] = []string{now.Format(time.RFC3339)}
+
+	// S3 specific condition keys
+	if userAgent := r.Header.Get("User-Agent"); userAgent != "" {
+		values["aws:UserAgent"] = []string{userAgent}
+	}
+
+	if referer := r.Header.Get("Referer"); referer != "" {
+		values["aws:Referer"] = []string{referer}
+	}
+
+	if extended, ok := r.Context().Value(existingObjectTagsKey{}).(map[string][]byte); ok {
+		for key, value := range extended {
+			if tagKey, found := strings.CutPrefix(key, s3_constants.AmzObjectTaggingPrefix); found && tagKey != "" {
+				values[ExistingObjectTagPrefix+tagKey] = []string{string(value)}
+			}
+		}
+	}
+
+	if tags := requestObjectTags(r); len(tags) > 0 {
+		for key, value := range tags {
+			values[RequestObjectTagPrefix+key] = []string{value}
+		}
+		values[RequestObjectTagKeys] = slices.Sorted(maps.Keys(tags))
 	}
 
 	// Authentication method
@@ -470,7 +527,7 @@ func (engine *PolicyEngine) ExtractConditionValuesFromRequest(r *http.Request) m
 		} else if strings.HasPrefix(authHeader, "AWS ") {
 			values["s3:authType"] = []string{"REST-HEADER"}
 		}
-	} else if r.URL.Query().Get("AWSAccessKeyId") != "" {
+	} else if query := r.URL.Query(); query.Get("AWSAccessKeyId") != "" || query.Get("X-Amz-Credential") != "" {
 		values["s3:authType"] = []string{"REST-QUERY-STRING"}
 	}
 

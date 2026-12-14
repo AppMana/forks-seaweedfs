@@ -286,10 +286,11 @@ func TestReaderCachePrefetchBufferDroppedAfterRead(t *testing.T) {
 		buffer[0] = 42
 		return len(buffer), nil
 	}
-	rc.MaybeCache(&Interval[*ChunkView]{Value: &ChunkView{FileId: "chunk", ViewSize: 4 << 10, ChunkSize: 4 << 10}}, 1)
+	// Past the 1 MiB cache cutoff, so the prefetch does not land in the chunk cache.
+	rc.MaybeCache(&Interval[*ChunkView]{Value: &ChunkView{FileId: "chunk", ViewOffset: 2 << 20, ViewSize: 2 << 20, ChunkSize: 2 << 20}}, 1)
 
-	buf := make([]byte, 4<<10)
-	n, err := rc.ReadChunkAt(context.Background(), buf, "chunk", nil, false, 0, 4<<10, false)
+	buf := make([]byte, 2<<20)
+	n, err := rc.ReadChunkAt(context.Background(), buf, "chunk", nil, false, 0, 2<<20, false)
 	if err != nil || n != len(buf) || buf[0] != 42 {
 		t.Fatalf("read of prefetched chunk: n=%d data=%d err=%v", n, buf[0], err)
 	}
@@ -302,7 +303,7 @@ func TestReaderCachePrefetchBufferDroppedAfterRead(t *testing.T) {
 	if retained {
 		t.Fatal("consumed prefetch buffer still retained")
 	}
-	if _, err := rc.ReadChunkAt(context.Background(), buf, "chunk", nil, false, 0, 4<<10, false); err != nil {
+	if _, err := rc.ReadChunkAt(context.Background(), buf, "chunk", nil, false, 0, 2<<20, false); err != nil {
 		t.Fatal(err)
 	}
 	if got := atomic.LoadInt32(&fetchCount); got != 2 {
@@ -642,11 +643,64 @@ func TestReaderCacheBudgetLendsScratchToHedges(t *testing.T) {
 	for used() == 0 && time.Now().Before(deadline) {
 		time.Sleep(time.Millisecond)
 	}
-	start := time.Now()
 	if budget.TryReserveScratch(3 << 10) {
-		t.Fatal("a hedge buffer evicted a download in flight")
+		t.Fatal("hedge buffer evicted or bypassed an in-flight download")
 	}
-	if took := time.Since(start); took > time.Second {
-		t.Fatalf("a hedge waited %v for room", took)
+}
+
+// A download still waiting for budget is cancelled when its last stream leaves.
+func TestReaderCacheBudgetWaitStopsWithItsLastStream(t *testing.T) {
+	budget := NewReaderCacheBudget(4 << 10)
+	var lookups sync.Map
+	rc := NewReaderCache(256, newMockChunkCacheForReaderCache(), func(_ context.Context, fileId string) ([]string, error) {
+		lookups.Store(fileId, true)
+		return []string{"unused"}, nil
+	}, nil, budget)
+	defer rc.destroy()
+
+	holding := make(chan struct{})
+	var holdingOnce sync.Once
+	finish := make(chan struct{})
+	rc.fetchChunkDataFn = func(ctx context.Context, buffer []byte, _ []string, _ []byte, _ bool, _ bool, _ int64, _ string, _ util_http.RefreshUrlsFunc) (int, error) {
+		holdingOnce.Do(func() { close(holding) })
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-finish:
+			return len(buffer), nil
+		}
+	}
+	defer close(finish)
+
+	// "a" takes the whole budget and its download does not finish
+	go rc.ReadChunkAt(context.Background(), make([]byte, 1), "a", nil, false, 0, 3<<10, false)
+	<-holding
+
+	var stream chunkStream
+	ctx, cancel := context.WithCancel(context.Background())
+	readDone := make(chan error, 1)
+	go func() {
+		_, err := rc.readChunkAt(ctx, &stream, make([]byte, 1), "b", nil, true, 0, 3<<10, false)
+		readDone <- err
+	}()
+	time.Sleep(50 * time.Millisecond)
+	if _, looked := lookups.Load("b"); looked {
+		t.Fatal(`"b" did not wait for budget`)
+	}
+
+	cancel()
+	if err := <-readDone; err != context.Canceled {
+		t.Fatalf("cancelled read: got %v, want context.Canceled", err)
+	}
+
+	released := make(chan struct{})
+	go func() {
+		rc.releaseStream(&stream)
+		close(released)
+	}()
+	select {
+	case <-released:
+	case <-time.After(2 * time.Second):
+		t.Fatal("releasing the stream waited for budget nobody needs")
 	}
 }

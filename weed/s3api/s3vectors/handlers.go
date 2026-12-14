@@ -5,15 +5,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	awsarn "github.com/aws/aws-sdk-go-v2/aws/arn"
 	"github.com/google/uuid"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/vector_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/policy_engine"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3tables"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -37,10 +43,17 @@ var handlers = map[string]func(*Server, http.ResponseWriter, *http.Request){
 	"ListVectors":              (*Server).handleListVectors,
 	"DeleteVectors":            (*Server).handleDeleteVectors,
 	"QueryVectors":             (*Server).handleQueryVectors,
+	"TagResource":              (*Server).handleTagResource,
+	"UntagResource":            (*Server).handleUntagResource,
+	"ListTagsForResource":      (*Server).handleListTagsForResource,
 }
 
 // lance table ids put indexes under a "vector" namespace inside their bucket.
-const indexNamespace = "vector"
+const indexNamespace = s3tables.VectorIndexNamespace
+
+// ensureIndexNamespaceAttempts bounds how often ensureIndexNamespace declares
+// the namespace again after losing it to a concurrent declare.
+const ensureIndexNamespaceAttempts = 3
 
 // Vector bucket records are s3tables table buckets; the S3 Vectors ARN form is
 // arn:aws:s3vectors:{region}:{account}:bucket/{name}[/index/{name}].
@@ -58,7 +71,7 @@ func (s *Server) s3tablesArn(bucket string) string {
 	return fmt.Sprintf("arn:aws:s3tables:%s:%s:bucket/%s", s.region, s.accountID, bucket)
 }
 
-func arnParts(v *vectorBucketARNs, name, arn string) error {
+func (s *Server) arnParts(v *vectorBucketARNs, name, arn string) error {
 	if arn == "" {
 		v.bucket = name
 		return nil
@@ -67,48 +80,51 @@ func arnParts(v *vectorBucketARNs, name, arn string) error {
 		v.bucket = arn
 		return nil
 	}
-	i := strings.Index(arn, "bucket/")
-	if i < 0 {
+	parsed, err := awsarn.Parse(arn)
+	if err != nil {
 		return fmt.Errorf("malformed ARN %q", arn)
 	}
-	rest := arn[i+len("bucket/"):]
-	parts := strings.Split(rest, "/index/")
-	v.bucket = parts[0]
-	if v.bucket == "" {
+	if !strings.HasPrefix(arn, s.vectorBucketArn("")) {
+		return fmt.Errorf("ARN %q does not belong to this vector namespace", arn)
+	}
+	parts := strings.Split(parsed.Resource, "/")
+	if (len(parts) != 2 && len(parts) != 4) || parts[0] != "bucket" || parts[1] == "" {
 		return fmt.Errorf("malformed ARN %q", arn)
 	}
-	if len(parts) == 2 {
-		v.index = parts[1]
+	if len(parts) == 4 && (parts[2] != "index" || parts[3] == "") {
+		return fmt.Errorf("malformed ARN %q", arn)
+	}
+	v.bucket, v.index = parts[1], ""
+	if len(parts) == 4 {
+		v.index = parts[3]
 	}
 	return nil
 }
 
-// bucketARNs resolves the bucket a bucket-level request names and rejects
-// forms that point at a different resource: an index ARN names a table, and an
-// ARN minted for another service names that service's bucket.
-func bucketARNs(name, arn string) (vectorBucketARNs, error) {
+// bucketARNs resolves bucket selectors and rejects index ARNs.
+func (s *Server) bucketARNs(name, arn string) (vectorBucketARNs, error) {
 	var v vectorBucketARNs
-	if err := arnParts(&v, name, arn); err != nil {
+	if err := s.arnParts(&v, name, arn); err != nil {
 		return v, err
 	}
 	if v.index != "" {
 		return v, fmt.Errorf("vectorBucketArn %q names an index, not a bucket", arn)
 	}
-	if strings.HasPrefix(arn, "arn:") {
-		if p := strings.SplitN(arn, ":", 6); len(p) > 2 && p[2] != "s3vectors" {
-			return v, fmt.Errorf("vectorBucketArn %q is not an s3vectors ARN", arn)
-		}
+	if name != "" && name != v.bucket {
+		return v, fmt.Errorf("vectorBucketName and vectorBucketArn name different buckets")
 	}
 	return v, nil
 }
 
-// resolveIndexARNs fills bucket and index from any combination of plain names,
-// a bucket ARN, and a full index ARN — callers may supply only an indexArn.
-func resolveIndexARNs(bucketName, bucketArn, indexName, indexArn string) (vectorBucketARNs, error) {
+// resolveIndexARNs resolves names, a bucket ARN, or an index ARN.
+func (s *Server) resolveIndexARNs(bucketName, bucketArn, indexName, indexArn string) (vectorBucketARNs, error) {
 	var v vectorBucketARNs
 	if strings.HasPrefix(indexArn, "arn:") {
-		if err := arnParts(&v, "", indexArn); err != nil {
+		if err := s.arnParts(&v, "", indexArn); err != nil {
 			return v, err
+		}
+		if v.index == "" {
+			return v, fmt.Errorf("indexArn %q does not name an index", indexArn)
 		}
 	} else if indexArn != "" {
 		return v, fmt.Errorf("indexArn must be an ARN, got %q", indexArn)
@@ -117,15 +133,24 @@ func resolveIndexARNs(bucketName, bucketArn, indexName, indexArn string) (vector
 		if !strings.HasPrefix(bucketArn, "arn:") {
 			return v, fmt.Errorf("vectorBucketArn must be an ARN, got %q", bucketArn)
 		}
-		if err := arnParts(&v, "", bucketArn); err != nil {
+		bucket, err := s.bucketARNs("", bucketArn)
+		if err != nil {
 			return v, err
 		}
+		if v.bucket != "" && v.bucket != bucket.bucket {
+			return v, fmt.Errorf("vectorBucketArn and indexArn name different buckets")
+		}
+		v.bucket = bucket.bucket
 	}
 	if v.bucket == "" {
 		v.bucket = bucketName
+	} else if bucketName != "" && bucketName != v.bucket {
+		return v, fmt.Errorf("vectorBucketName and ARN bucket name different buckets")
 	}
 	if v.index == "" {
 		v.index = indexName
+	} else if indexName != "" && indexName != v.index {
+		return v, fmt.Errorf("indexName and indexArn name different indexes")
 	}
 	if v.bucket == "" || v.index == "" {
 		return v, fmt.Errorf("vectorBucketName and indexName (or indexArn) are required")
@@ -144,10 +169,6 @@ func (s *Server) indexRecord(ctx context.Context, bucket, index string) (map[str
 		Name:           index,
 	}, &resp)
 	return resp, err
-}
-
-func (s *Server) catalog(ctx context.Context, operation string, req, resp interface{}, r *http.Request) error {
-	return s.tables.Execute(ctx, s.filerClient, operation, req, resp, identityOf(r))
 }
 
 // internalCatalog runs catalog bookkeeping under the trusted identity. It is
@@ -169,7 +190,8 @@ func catalogErrCode(err error) string {
 func catalogErr(w http.ResponseWriter, err error) {
 	var apiErr *s3tables.S3TablesError
 	if !errors.As(err, &apiErr) {
-		writeError(w, http.StatusInternalServerError, "InternalFailure", "internal error")
+		glog.Errorf("S3 Vectors: catalog: %v", err)
+		writeError(w, http.StatusInternalServerError, "InternalFailure", internalErrorMessage)
 		return
 	}
 	switch {
@@ -187,10 +209,12 @@ func catalogErr(w http.ResponseWriter, err error) {
 	}
 }
 
+const internalErrorMessage = "internal error, see the S3 gateway log"
+
 // vectorErr maps a VectorService gRPC status onto the API's error shape.
 // Engine messages reach clients only for codes that describe the request
 // itself; transport and internal details stay in the server log.
-func vectorErr(w http.ResponseWriter, err error) {
+func vectorErr(w http.ResponseWriter, r *http.Request, arns vectorBucketARNs, err error) {
 	msg := status.Convert(err).Message()
 	switch status.Code(err) {
 	case codes.NotFound:
@@ -200,10 +224,11 @@ func vectorErr(w http.ResponseWriter, err error) {
 	case codes.PermissionDenied, codes.Unauthenticated:
 		writeError(w, http.StatusForbidden, "AccessDeniedException", "access denied")
 	case codes.Unavailable:
+		glog.Warningf("S3 Vectors: %s %s/%s: %v", operationFromRequest(r), arns.bucket, arns.index, err)
 		writeError(w, http.StatusServiceUnavailable, "ServiceUnavailableException", "vector service unavailable")
 	default:
-		glog.V(1).Infof("S3 Vectors: engine error: %v", err)
-		writeError(w, http.StatusInternalServerError, "InternalFailure", "internal error")
+		glog.Errorf("S3 Vectors: %s %s/%s: %v", operationFromRequest(r), arns.bucket, arns.index, err)
+		writeError(w, http.StatusInternalServerError, "InternalFailure", internalErrorMessage)
 	}
 }
 
@@ -211,26 +236,36 @@ func vectorErr(w http.ResponseWriter, err error) {
 // calls are internal: a caller's CreateTable grant is what authorizes the
 // index, so it must not also need namespace reads or writes.
 func (s *Server) ensureIndexNamespace(ctx context.Context, bucket string) error {
-	var resp map[string]interface{}
-	err := s.internalCatalog(ctx, "GetNamespace", &s3tables.GetNamespaceRequest{
-		TableBucketARN: s.s3tablesArn(bucket),
-		Namespace:      []string{indexNamespace},
-	}, &resp)
-	if err == nil {
-		return nil
+	var err error
+	for attempt := 0; attempt < ensureIndexNamespaceAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(time.Duration(attempt) * 50 * time.Millisecond)
+		}
+		var resp map[string]interface{}
+		err = s.internalCatalog(ctx, "GetNamespace", &s3tables.GetNamespaceRequest{
+			TableBucketARN: s.s3tablesArn(bucket),
+			Namespace:      []string{indexNamespace},
+		}, &resp)
+		if err == nil {
+			return nil
+		}
+		if code := catalogErrCode(err); code != s3tables.ErrCodeNoSuchNamespace && code != s3tables.ErrCodeNoSuchBucket {
+			return err
+		}
+		err = s.internalCatalog(ctx, "CreateNamespace", &s3tables.CreateNamespaceRequest{
+			TableBucketARN: s.s3tablesArn(bucket),
+			Namespace:      []string{indexNamespace},
+		}, &resp)
+		// A concurrent CreateIndex may have won the create, or taken over this
+		// one's namespace before it was confirmed.
+		if err == nil || catalogErrCode(err) == s3tables.ErrCodeNamespaceAlreadyExists {
+			return nil
+		}
+		if catalogErrCode(err) != s3tables.ErrCodeConflict {
+			return err
+		}
 	}
-	if code := catalogErrCode(err); code != s3tables.ErrCodeNoSuchNamespace && code != s3tables.ErrCodeNoSuchBucket {
-		return err
-	}
-	err = s.internalCatalog(ctx, "CreateNamespace", &s3tables.CreateNamespaceRequest{
-		TableBucketARN: s.s3tablesArn(bucket),
-		Namespace:      []string{indexNamespace},
-	}, &resp)
-	// A concurrent CreateIndex may have won the create.
-	if err != nil && catalogErrCode(err) != s3tables.ErrCodeNamespaceAlreadyExists {
-		return err
-	}
-	return nil
+	return err
 }
 
 func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request) {
@@ -239,6 +274,7 @@ func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	setRequestTarget(r, req.VectorBucketName, "")
 	if req.VectorBucketName == "" {
 		writeError(w, http.StatusBadRequest, "ValidationException", "vectorBucketName is required")
 		return
@@ -247,22 +283,44 @@ func (s *Server) handleCreateVectorBucket(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
+	if err := s3tables.ValidateTagsWithLimit(req.Tags, maxResourceTags); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	// The catalog keeps the s3tables field name; GetVectorBucket renames it back.
 	enc := req.EncryptionConfiguration
 	if len(enc) != 0 {
 		enc = map[string]interface{}{"sseAlgorithm": enc["sseType"]}
 	}
+	// No bucket exists yet, so check against the handler account as the
+	// catalog does for CreateTableBucket.
+	principal := s.tables.PrincipalFor(r)
+	allowed := func(action, bucket string) bool {
+		resource := "*"
+		if bucket != "" {
+			resource = s.vectorBucketArn(bucket)
+		}
+		return s.checkPermission(r, action, principal, s.tables.PrincipalFor(nil), "", resource, s.policyContext(r, bucket, nil, nil, setTags(req.Tags)))
+	}
+	// Tagging names the new bucket, so a grant scoped to it applies.
+	if !allowed("s3vectors:CreateVectorBucket", "") ||
+		(len(req.Tags) > 0 && !allowed("s3vectors:TagResource", req.VectorBucketName)) {
+		catalogErr(w, errVectorDenied)
+		return
+	}
 	var resp map[string]interface{}
-	err := s.catalog(r.Context(), "CreateTableBucket",
+	err := s.internal.Execute(r.Context(), s.filerClient, "CreateTableBucket",
 		&s3tables.CreateTableBucketRequest{
 			Name:                    req.VectorBucketName,
 			Format:                  s3tables.FormatLance,
 			EncryptionConfiguration: enc,
-		}, &resp, r)
+			Tags:                    req.Tags,
+		}, &resp, identityOf(r))
 	if err != nil {
 		catalogErr(w, err)
 		return
 	}
+	authorizeRequest(r, req.VectorBucketName, "")
 	writeJSON(w, http.StatusOK, &CreateVectorBucketResponse{VectorBucketArn: s.vectorBucketArn(req.VectorBucketName)})
 }
 
@@ -272,7 +330,7 @@ func (s *Server) handleGetVectorBucket(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -329,24 +387,24 @@ func (s *Server) handleListVectorBuckets(w http.ResponseWriter, r *http.Request)
 		catalogErr(w, err)
 		return
 	}
-	principal := s.tables.PrincipalFor(identityOf(r))
-	pctx := s.tables.PolicyContext(r)
+	principal := s.tables.PrincipalFor(r)
 	// The catalog token continues the filtered page: ICEBERG buckets drop out
 	// of the listing, Lance and format-less legacy buckets stay.
 	out := &ListVectorBucketsResponse{NextToken: resp.ContinuationToken, VectorBuckets: []*VectorBucket{}}
 	for _, b := range resp.TableBuckets {
-		if b.Format != "" && b.Format != s3tables.FormatLance {
+		if !IsVectorBucketFormat(b.Format) {
 			continue
 		}
-		owner, policy, err := s.vectorPolicyView(r.Context(), b.Name)
+		owner, policy, tags, err := s.vectorPolicyView(r.Context(), b.Name)
 		if err != nil {
 			// A bucket that vanished mid-list drops out of the page rather
 			// than failing the whole listing.
 			continue
 		}
 		arn := s.vectorBucketArn(b.Name)
-		if !s3tables.CheckPermissionWithContext("s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
-			!s3tables.CheckPermissionWithContext("s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
+		pctx := s.policyContext(r, b.Name, tags, tags, tagRequest{})
+		if !s.checkPermission(r, "s3vectors:ListVectorBuckets", principal, owner, policy, arn, pctx) &&
+			!s.checkPermission(r, "s3vectors:GetVectorBucket", principal, owner, policy, arn, pctx) {
 			continue
 		}
 		created, _ := time.Parse(time.RFC3339, b.CreatedAt)
@@ -365,30 +423,34 @@ func (s *Server) handleDeleteVectorBucket(w http.ResponseWriter, r *http.Request
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:DeleteVectorBucket", arns.bucket, ""); err != nil {
+	record, err := s.authorizeVector(r.Context(), r, "s3vectors:DeleteVectorBucket", arns.bucket, "")
+	if err != nil {
 		catalogErr(w, err)
 		return
 	}
+	// Only the bucket authorized above is deleted, not one created again
+	// under its name since.
+	ctx := s3tables.WithTableBucketCreatedAt(r.Context(), record.CreatedAt)
 	var resp map[string]interface{}
-	err = s.internalCatalog(r.Context(), "DeleteTableBucket",
+	err = s.internalCatalog(ctx, "DeleteTableBucket",
 		&s3tables.DeleteTableBucketRequest{TableBucketARN: s.s3tablesArn(arns.bucket)}, &resp)
 	if err != nil && catalogErrCode(err) == s3tables.ErrCodeBucketNotEmpty {
 		// The implicit index namespace counts as bucket content even when it
 		// holds no indexes; drop it under the delete's own authorization and
 		// retry once. A namespace still holding indexes keeps the conflict.
 		var nsResp map[string]interface{}
-		nsErr := s.internalCatalog(context.WithoutCancel(r.Context()), "DeleteNamespace",
+		nsErr := s.internalCatalog(context.WithoutCancel(ctx), "DeleteNamespace",
 			&s3tables.DeleteNamespaceRequest{
 				TableBucketARN: s.s3tablesArn(arns.bucket),
 				Namespace:      []string{indexNamespace},
 			}, &nsResp)
 		if nsErr == nil {
-			err = s.internalCatalog(r.Context(), "DeleteTableBucket",
+			err = s.internalCatalog(ctx, "DeleteTableBucket",
 				&s3tables.DeleteTableBucketRequest{TableBucketARN: s.s3tablesArn(arns.bucket)}, &resp)
 		} else if code := catalogErrCode(nsErr); code != s3tables.ErrCodeNoSuchNamespace {
 			glog.V(1).Infof("S3 Vectors: drop internal namespace in %s: %v", arns.bucket, nsErr)
@@ -432,10 +494,10 @@ var errNoVectorPolicy = errors.New("vector bucket policy not found")
 
 // validateVectorPolicy rejects a document the evaluator cannot honor: the
 // shared Statement shape has no negated fields, so a rule relying on one would
-// silently lose its exclusion; conditions are unsupported since the vector
-// evaluation supplies no condition keys; and a rule naming another service is
-// a dead rule the writer believes is enforced. The document must decode into
-// the same typed form the evaluator uses.
+// silently lose its exclusion; a condition on a key the vector evaluation does
+// not supply, or with an operator it does not know, never matches; and a rule
+// naming another service is a dead rule the writer believes is enforced. The
+// document must decode into the same typed form the evaluator uses.
 func validateVectorPolicy(raw string) error {
 	var typed s3tables.PolicyDocument
 	if err := json.Unmarshal([]byte(raw), &typed); err != nil {
@@ -445,16 +507,48 @@ func validateVectorPolicy(raw string) error {
 	if err := json.Unmarshal([]byte(raw), &doc); err != nil {
 		return fmt.Errorf("invalid policy document: %w", err)
 	}
+	for key := range doc {
+		if key != "Statement" && strings.EqualFold(key, "Statement") {
+			return fmt.Errorf("invalid policy document: %s must be spelled Statement", key)
+		}
+	}
 	for _, stmt := range policyStatements(doc) {
 		for key := range stmt {
-			for _, field := range []string{"NotAction", "NotResource", "NotPrincipal", "Condition"} {
+			for _, field := range []string{"NotAction", "NotResource", "NotPrincipal"} {
 				if strings.EqualFold(key, field) {
 					return fmt.Errorf("invalid policy document: %s is not supported", field)
 				}
 			}
+			for _, field := range []string{"Condition", "Effect"} {
+				if key != field && strings.EqualFold(key, field) {
+					return fmt.Errorf("invalid policy document: %s must be spelled %s", key, field)
+				}
+			}
+		}
+		if condition, ok := stmt["Condition"]; ok && condition == nil && stmt["Effect"] == "Allow" {
+			return fmt.Errorf("invalid policy document: an Allow statement's Condition must not be null")
 		}
 	}
 	for _, stmt := range typed.Statement {
+		if stmt.SplitCondition() {
+			return fmt.Errorf("invalid policy document: a statement's Condition must be under one key")
+		}
+		for operator, keys := range stmt.Condition {
+			if _, err := policy_engine.GetConditionEvaluator(operator); err != nil {
+				return fmt.Errorf("invalid policy document: condition operator %q is not supported", operator)
+			}
+			if len(keys) == 0 {
+				return fmt.Errorf("invalid policy document: condition %s needs at least one key", operator)
+			}
+			for key, value := range keys {
+				if !vectorConditionKey(key) {
+					return fmt.Errorf("invalid policy document: condition key %q is not supported in a vector bucket policy", key)
+				}
+				if !s3tables.ConditionValue(operator, value) {
+					return fmt.Errorf("invalid policy document: condition %s on %q needs values %s can read (a number for Numeric*, an RFC 3339 time for Date*, true or false for Bool and Null, an IP or CIDR for IpAddress)", operator, key, operator)
+				}
+			}
+		}
 		for _, action := range statementActions(stmt.Action) {
 			if service, _, found := strings.Cut(action, ":"); found && service != "s3vectors" {
 				return fmt.Errorf("invalid policy document: action %q is not enforceable in a vector bucket policy", action)
@@ -467,6 +561,19 @@ func validateVectorPolicy(raw string) error {
 		}
 	}
 	return nil
+}
+
+// vectorConditionKey reports whether the vector evaluation supplies key.
+func vectorConditionKey(key string) bool {
+	if key == "aws:TagKeys" {
+		return true
+	}
+	for _, prefix := range []string{"aws:ResourceTag/", "aws:RequestTag/", "s3vectors:VectorBucketTag/"} {
+		if tagKey, ok := strings.CutPrefix(key, prefix); ok {
+			return tagKey != ""
+		}
+	}
+	return false
 }
 
 // arnService returns the service field of an ARN in any partition.
@@ -612,38 +719,99 @@ func stripVectorActions(raw string) (string, bool) {
 // identity for the authorization lookup; nothing reaches the caller until
 // the permission check below it passes.
 func (s *Server) vectorBucket(ctx context.Context, bucket string) (*s3tables.GetTableBucketResponse, error) {
-	var resp s3tables.GetTableBucketResponse
-	if err := s.internalCatalog(ctx, "GetTableBucket",
-		&s3tables.GetTableBucketRequest{TableBucketARN: s.s3tablesArn(bucket)}, &resp); err != nil {
-		return nil, err
-	}
-	return &resp, nil
+	record, _, err := s.vectorBucketEntry(ctx, bucket)
+	return record, err
 }
 
-// vectorPolicy reads the bucket's stored s3vectors policy. A bucket written
-// before the dedicated key carried the raw document in the shared policy
-// slot; one that still names vector actions keeps working until the next
-// vector policy write migrates it out.
-func (s *Server) vectorPolicy(ctx context.Context, bucket string) (string, error) {
-	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
-	var policy string
+// vectorBucketEntry is vectorBucket plus the attributes of the bucket entry
+// the record was read from: its policy and tags, with no second lookup.
+func (s *Server) vectorBucketEntry(ctx context.Context, bucket string) (*s3tables.GetTableBucketResponse, map[string][]byte, error) {
+	return s.internal.GetTableBucketEntry(ctx, s.filerClient,
+		&s3tables.GetTableBucketRequest{TableBucketARN: s.s3tablesArn(bucket)}, "")
+}
+
+// indexTags reads an index's tags; one not created yet has none.
+func (s *Server) indexTags(ctx context.Context, bucket, index string) (map[string]string, error) {
+	dir, name := splitEntryPath(s3tables.GetTablePath(bucket, indexNamespace, index))
+	var tags map[string]string
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
 			Directory: dir,
 			Name:      name,
 		})
+		if errors.Is(err, filer_pb.ErrNotFound) {
+			return nil
+		}
 		if err != nil {
 			return err
 		}
-		policy = vectorPolicyFromExt(resp.Entry.Extended)
-		return nil
+		tags, err = tagsFromExt(resp.Entry.Extended)
+		return err
 	})
-	return policy, err
+	return tags, err
 }
 
-// vectorPolicyView resolves a bucket's owner and stored s3vectors policy in
-// one filer lookup — the per-bucket check the vector listing runs.
-func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, policy string, err error) {
+func tagsFromExt(ext map[string][]byte) (map[string]string, error) {
+	raw := ext[s3tables.ExtendedKeyTags]
+	if len(raw) == 0 {
+		return nil, nil
+	}
+	var tags map[string]string
+	if err := json.Unmarshal(raw, &tags); err != nil {
+		return nil, fmt.Errorf("decode tags: %w", err)
+	}
+	return tags, nil
+}
+
+// readsResourceTags reports whether a policy has a condition on
+// aws:ResourceTag, which on an index needs the index's tags read. A document
+// that does not decode is treated as having one.
+func readsResourceTags(policy string) bool {
+	if policy == "" {
+		return false
+	}
+	var doc s3tables.PolicyDocument
+	if json.Unmarshal([]byte(policy), &doc) != nil {
+		return true
+	}
+	for _, stmt := range doc.Statement {
+		for _, keys := range stmt.Condition {
+			for key := range keys {
+				if strings.HasPrefix(key, "aws:ResourceTag/") {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// tagRequest is what a request sets or removes, for aws:RequestTag and
+// aws:TagKeys.
+type tagRequest struct {
+	tags map[string]string
+	keys []string
+}
+
+func setTags(tags map[string]string) tagRequest {
+	return tagRequest{tags: tags, keys: slices.Sorted(maps.Keys(tags))}
+}
+
+// policyContext is the catalog's evaluation context plus the tag condition
+// keys: aws:ResourceTag reads the target's tags and s3vectors:VectorBucketTag
+// the bucket's.
+func (s *Server) policyContext(r *http.Request, bucket string, bucketTags, resourceTags map[string]string, req tagRequest) *s3tables.PolicyContext {
+	pctx := s.tables.PolicyContext(r, bucket)
+	pctx.TableBucketTags = bucketTags
+	pctx.ResourceTags = resourceTags
+	pctx.RequestTags = req.tags
+	pctx.TagKeys = req.keys
+	return pctx
+}
+
+// vectorPolicyView resolves a bucket's owner, stored s3vectors policy and
+// tags in one filer lookup — the per-bucket check the vector listing runs.
+func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, policy string, tags map[string]string, err error) {
 	dir, name := splitEntryPath(s3tables.GetTableBucketPath(bucket))
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		resp, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
@@ -661,9 +829,10 @@ func (s *Server) vectorPolicyView(ctx context.Context, bucket string) (owner, po
 		}
 		owner = meta.OwnerAccountID
 		policy = vectorPolicyFromExt(resp.Entry.Extended)
-		return nil
+		tags, err = tagsFromExt(resp.Entry.Extended)
+		return err
 	})
-	return owner, policy, err
+	return owner, policy, tags, err
 }
 
 // mutateVectorPolicy applies a change to the bucket's vector-policy
@@ -706,25 +875,47 @@ func (s *Server) mutateVectorPolicy(ctx context.Context, bucket string, mutate f
 	})
 }
 
-// isVectorBucket reports whether the catalog record describes a vector
-// bucket: an explicit ICEBERG bucket is not one, while a bucket declared
-// before formats existed reads as Lance.
+// IsVectorBucketFormat reports whether a table bucket of this format is a
+// vector bucket: an explicit ICEBERG bucket is not one, while a bucket
+// declared before formats existed reads as Lance.
+func IsVectorBucketFormat(format string) bool {
+	return format == "" || format == s3tables.FormatLance
+}
+
 func isVectorBucket(record *s3tables.GetTableBucketResponse) bool {
-	return record.Format == "" || record.Format == s3tables.FormatLance
+	return IsVectorBucketFormat(record.Format)
 }
 
 // errVectorDenied marks a failed vector permission check inside a policy
 // mutation; catalogErr renders it as AccessDenied.
 var errVectorDenied = &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
 
+var errVectorBucketReplaced = &s3tables.S3TablesError{Type: s3tables.ErrCodeConflict,
+	Message: "vector bucket changed concurrently, retry the request"}
+
 // checkVectorPolicyDoc evaluates the caller's vector action against the
 // document the entry currently holds. Called inside a policy mutation's
 // compare-and-swap, so a grant revoked between reads never authorizes the
-// pending write.
-func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket, owner string, ext map[string][]byte) bool {
-	principal := s.tables.PrincipalFor(identityOf(r))
-	return s3tables.CheckPermissionWithContext(action, principal, owner,
-		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.tables.PolicyContext(r))
+// pending write, and the entry must still be the bucket record was read from.
+func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket string, record *s3tables.GetTableBucketResponse, ext map[string][]byte) error {
+	setRequestTarget(r, bucket, "")
+	var meta struct {
+		CreatedAt time.Time `json:"createdAt"`
+	}
+	if json.Unmarshal(ext[s3tables.ExtendedKeyMetadata], &meta) != nil || !meta.CreatedAt.Equal(record.CreatedAt) {
+		return errVectorBucketReplaced
+	}
+	tags, err := tagsFromExt(ext)
+	if err != nil {
+		return err
+	}
+	principal := s.tables.PrincipalFor(r)
+	if !s.checkPermission(r, action, principal, record.OwnerAccountID,
+		vectorPolicyFromExt(ext), s.vectorBucketArn(bucket), s.policyContext(r, bucket, tags, tags, tagRequest{})) {
+		return errVectorDenied
+	}
+	authorizeRequest(r, bucket, "")
+	return nil
 }
 
 // authorizeVector grants the request's own vector operation — not a catalog
@@ -734,27 +925,50 @@ func (s *Server) checkVectorPolicyDoc(r *http.Request, action, bucket, owner str
 // trusted internal path, the same pattern the implicit namespace uses.
 // The returned record saves the handler a second bucket lookup.
 func (s *Server) authorizeVector(ctx context.Context, r *http.Request, action, bucket, index string) (*s3tables.GetTableBucketResponse, error) {
-	record, err := s.vectorBucket(ctx, bucket)
+	return s.authorizeVectorTags(ctx, r, action, bucket, index, tagRequest{})
+}
+
+// authorizeVectorTags is authorizeVector for a request that sets or removes
+// tags.
+func (s *Server) authorizeVectorTags(ctx context.Context, r *http.Request, action, bucket, index string, req tagRequest) (*s3tables.GetTableBucketResponse, error) {
+	record, _, err := s.authorizeVectorPolicy(ctx, r, action, bucket, index, req)
+	return record, err
+}
+
+// authorizeVectorPolicy is authorizeVectorTags that also returns the
+// s3vectors policy the request was granted under. The record, the policy and
+// the tags all come from one read of the bucket entry.
+func (s *Server) authorizeVectorPolicy(ctx context.Context, r *http.Request, action, bucket, index string, req tagRequest) (*s3tables.GetTableBucketResponse, string, error) {
+	setRequestTarget(r, bucket, index)
+	record, ext, err := s.vectorBucketEntry(ctx, bucket)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	policy, err := s.vectorPolicy(ctx, bucket)
+	policy := vectorPolicyFromExt(ext)
+	bucketTags, err := tagsFromExt(ext)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	resourceARN := s.vectorBucketArn(bucket)
+	resourceARN, resourceTags := s.vectorBucketArn(bucket), bucketTags
 	if index != "" {
-		resourceARN = s.indexArn(bucket, index)
+		resourceARN, resourceTags = s.indexArn(bucket, index), nil
+		if _, usesIAM := s.authenticator.(IAMAuthorizer); readsResourceTags(policy) || usesIAM {
+			if resourceTags, err = s.indexTags(ctx, bucket, index); err != nil {
+				return nil, "", err
+			}
+		}
 	}
-	principal := s.tables.PrincipalFor(identityOf(r))
-	if !s3tables.CheckPermissionWithContext(action, principal, record.OwnerAccountID, policy, resourceARN, s.tables.PolicyContext(r)) {
-		return nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
+	principal := s.tables.PrincipalFor(r)
+	if !s.checkPermission(r, action, principal, record.OwnerAccountID, policy, resourceARN,
+		s.policyContext(r, bucket, bucketTags, resourceTags, req)) {
+		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeAccessDenied, Message: "access denied"}
 	}
 	if !isVectorBucket(record) {
-		return nil, &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchBucket,
+		return nil, "", &s3tables.S3TablesError{Type: s3tables.ErrCodeNoSuchBucket,
 			Message: fmt.Sprintf("vector bucket %s not found", bucket)}
 	}
-	return record, nil
+	authorizeRequest(r, bucket, index)
+	return record, policy, nil
 }
 
 func (s *Server) handlePutVectorBucketPolicy(w http.ResponseWriter, r *http.Request) {
@@ -763,7 +977,7 @@ func (s *Server) handlePutVectorBucketPolicy(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -783,8 +997,8 @@ func (s *Server) handlePutVectorBucketPolicy(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	err = s.mutateVectorPolicy(r.Context(), arns.bucket, func(ext map[string][]byte) error {
-		if !s.checkVectorPolicyDoc(r, "s3vectors:PutVectorBucketPolicy", arns.bucket, record.OwnerAccountID, ext) {
-			return errVectorDenied
+		if err := s.checkVectorPolicyDoc(r, "s3vectors:PutVectorBucketPolicy", arns.bucket, record, ext); err != nil {
+			return err
 		}
 		// A raw vector document still in the shared slot migrates out with
 		// this write; catalog rules in it stay untouched.
@@ -811,16 +1025,13 @@ func (s *Server) handleGetVectorBucketPolicy(w http.ResponseWriter, r *http.Requ
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:GetVectorBucketPolicy", arns.bucket, ""); err != nil {
-		catalogErr(w, err)
-		return
-	}
-	policy, err := s.vectorPolicy(r.Context(), arns.bucket)
+	// The policy returned is the one the request was granted under.
+	_, policy, err := s.authorizeVectorPolicy(r.Context(), r, "s3vectors:GetVectorBucketPolicy", arns.bucket, "", tagRequest{})
 	if err != nil {
 		catalogErr(w, err)
 		return
@@ -838,7 +1049,7 @@ func (s *Server) handleDeleteVectorBucketPolicy(w http.ResponseWriter, r *http.R
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -854,8 +1065,8 @@ func (s *Server) handleDeleteVectorBucketPolicy(w http.ResponseWriter, r *http.R
 		return
 	}
 	err = s.mutateVectorPolicy(r.Context(), arns.bucket, func(ext map[string][]byte) error {
-		if !s.checkVectorPolicyDoc(r, "s3vectors:DeleteVectorBucketPolicy", arns.bucket, record.OwnerAccountID, ext) {
-			return errVectorDenied
+		if err := s.checkVectorPolicyDoc(r, "s3vectors:DeleteVectorBucketPolicy", arns.bucket, record, ext); err != nil {
+			return err
 		}
 		removed := false
 		if _, ok := ext[vectorPolicyKey]; ok {
@@ -903,7 +1114,7 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", "unknown distanceMetric "+req.DistanceMetric)
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -912,57 +1123,118 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", "dimension must be 1..=4096")
 		return
 	}
+	if err := validateMetadataConfiguration(req.MetadataConfiguration); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	if err := s3tables.ValidateTagsWithLimit(req.Tags, maxResourceTags); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	// The create grant is exercised before any write: a denied caller must not
 	// leave even the implicit namespace behind.
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:CreateIndex", arns.bucket, arns.index); err != nil {
+	bucketRecord, err := s.authorizeVectorTags(r.Context(), r, "s3vectors:CreateIndex", arns.bucket, arns.index, setTags(req.Tags))
+	if err != nil {
 		catalogErr(w, err)
 		return
 	}
+	if len(req.Tags) > 0 {
+		if _, err := s.authorizeVectorTags(r.Context(), r, "s3vectors:TagResource", arns.bucket, arns.index, setTags(req.Tags)); err != nil {
+			catalogErr(w, err)
+			return
+		}
+	}
+	// The catalog writes land only in the bucket authorized above.
+	bound := s3tables.WithTableBucketCreatedAt(r.Context(), bucketRecord.CreatedAt)
 	// The namespace is implicit on AWS and internal bookkeeping here.
-	if err := s.ensureIndexNamespace(r.Context(), arns.bucket); err != nil {
+	if err := s.ensureIndexNamespace(bound, arns.bucket); err != nil {
 		catalogErr(w, err)
 		return
 	}
-	// Only a caller who passed the create check may learn an index exists.
+	metadata := map[string]interface{}{
+		"dimension":      fmt.Sprint(req.Dimension),
+		"distanceMetric": strings.ToLower(req.DistanceMetric),
+		"createNonce":    uuid.NewString(),
+		"initializing":   "true",
+	}
+	var nonFilterable []string
+	if req.MetadataConfiguration != nil {
+		nonFilterable = slices.Clone(req.MetadataConfiguration.NonFilterableMetadataKeys)
+		keys, _ := json.Marshal(nonFilterable)
+		metadata["nonFilterableMetadataKeys"] = string(keys)
+	}
 	var existing map[string]interface{}
 	getErr := s.internalCatalog(r.Context(), "GetTable", &s3tables.GetTableRequest{
 		TableBucketARN: s.s3tablesArn(arns.bucket),
 		Namespace:      []string{indexNamespace},
 		Name:           arns.index,
 	}, &existing)
+	created := false
+	versionToken := ""
 	switch {
 	case getErr == nil:
-		writeError(w, http.StatusConflict, "ConflictException",
-			fmt.Sprintf("index %s already exists", arns.index))
-		return
-	case catalogErrCode(getErr) != s3tables.ErrCodeNoSuchTable:
-		catalogErr(w, getErr)
-		return
-	}
-	metadata := map[string]string{
-		"dimension":      fmt.Sprint(req.Dimension),
-		"distanceMetric": req.DistanceMetric,
-		// The nonce marks the record this request created, so a rollback after
-		// an engine failure can never erase a pre-existing index.
-		"createNonce": uuid.NewString(),
-	}
-	var nonFilterable []string
-	if req.MetadataConfiguration != nil {
-		nonFilterable = req.MetadataConfiguration.NonFilterableMetadataKeys
-		if keys, err := json.Marshal(nonFilterable); err == nil {
-			metadata["nonFilterableMetadataKeys"] = string(keys)
+		index := indexFromRecord(s, arns.bucket, arns.index, existing)
+		storedMetric, _ := distanceMetric(index.DistanceMetric)
+		var storedKeys []string
+		if index.MetadataConfiguration != nil {
+			storedKeys = slices.Clone(index.MetadataConfiguration.NonFilterableMetadataKeys)
 		}
-	}
-	metadataJSON, _ := json.Marshal(metadata)
-	err = s.internalCatalog(r.Context(), "CreateTable", &s3tables.CreateTableRequest{
-		TableBucketARN: s.s3tablesArn(arns.bucket),
-		Namespace:      []string{indexNamespace},
-		Name:           arns.index,
-		Format:         s3tables.FormatLance,
-		Metadata:       &s3tables.TableMetadata{FullMetadata: metadataJSON},
-	}, nil)
-	if err != nil {
-		catalogErr(w, err)
+		slices.Sort(storedKeys)
+		slices.Sort(nonFilterable)
+		meta, _ := existing["metadata"].(map[string]interface{})
+		full, _ := meta["fullMetadata"].(map[string]interface{})
+		if full["initializing"] != "true" || index.Dimension != req.Dimension ||
+			storedMetric != metric ||
+			!slices.Equal(storedKeys, nonFilterable) {
+			writeError(w, http.StatusConflict, "ConflictException", fmt.Sprintf("index %s already exists", arns.index))
+			return
+		}
+		metadata = full
+		metadataJSON, _ := json.Marshal(metadata)
+		var response s3tables.UpdateTableResponse
+		if err := s.internalCatalog(bound, "UpdateTable", &s3tables.UpdateTableRequest{
+			TableBucketARN: s.s3tablesArn(arns.bucket),
+			Namespace:      []string{indexNamespace},
+			Name:           arns.index,
+			VersionToken:   recordVersionToken(existing),
+			Metadata:       &s3tables.TableMetadata{FullMetadata: metadataJSON},
+		}, &response); err != nil {
+			catalogErr(w, err)
+			return
+		}
+		versionToken = response.VersionToken
+	case catalogErrCode(getErr) == s3tables.ErrCodeNoSuchTable:
+		metadataJSON, _ := json.Marshal(metadata)
+		var response s3tables.CreateTableResponse
+		err = s.internalCatalog(bound, "CreateTable", &s3tables.CreateTableRequest{
+			TableBucketARN: s.s3tablesArn(arns.bucket),
+			Namespace:      []string{indexNamespace},
+			Name:           arns.index,
+			Format:         s3tables.FormatLance,
+			Metadata:       &s3tables.TableMetadata{FullMetadata: metadataJSON},
+			Tags:           req.Tags,
+		}, &response)
+		if err != nil {
+			catalogErr(w, err)
+			return
+		}
+		var record map[string]interface{}
+		if err := s.internalCatalog(bound, "GetTable", &s3tables.GetTableRequest{
+			TableBucketARN: s.s3tablesArn(arns.bucket),
+			Namespace:      []string{indexNamespace},
+			Name:           arns.index,
+		}, &record); err != nil {
+			catalogErr(w, err)
+			return
+		}
+		if recordNonce(record) != metadata["createNonce"] || recordVersionToken(record) != response.VersionToken {
+			writeError(w, http.StatusConflict, "ConflictException", "index changed during creation; retry the request")
+			return
+		}
+		created = true
+		versionToken = response.VersionToken
+	default:
+		catalogErr(w, getErr)
 		return
 	}
 	_, err = s.vectors.CreateIndex(r.Context(), &vector_pb.CreateIndexRequest{
@@ -972,17 +1244,27 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		NonFilterableMetadataKeys: nonFilterable,
 	})
 	if err != nil {
-		// Roll the index record back so a half-created index does not linger.
-		// The delete runs past a client disconnect and only removes the record
-		// this request created: the nonce must match, and the versionToken
-		// compare-and-swap keeps a racing create from being erased.
+		if !created {
+			vectorErr(w, r, arns, err)
+			return
+		}
+		if !errors.Is(err, errNoVectorServer) {
+			switch status.Code(err) {
+			case codes.InvalidArgument, codes.PermissionDenied, codes.Unauthenticated, codes.FailedPrecondition, codes.AlreadyExists, codes.NotFound, codes.OutOfRange, codes.Unimplemented:
+			default:
+				vectorErr(w, r, arns, err)
+				return
+			}
+		}
+		// Only definite failures roll back; an unknown outcome may have committed.
+		// The nonce and version token protect a concurrent replacement.
 		ctx := context.WithoutCancel(r.Context())
 		var rec map[string]interface{}
 		if gerr := s.internalCatalog(ctx, "GetTable", &s3tables.GetTableRequest{
 			TableBucketARN: s.s3tablesArn(arns.bucket),
 			Namespace:      []string{indexNamespace},
 			Name:           arns.index,
-		}, &rec); gerr == nil && recordNonce(rec) == metadata["createNonce"] {
+		}, &rec); gerr == nil && recordNonce(rec) == metadata["createNonce"] && recordVersionToken(rec) == versionToken {
 			var delResp map[string]interface{}
 			if derr := s.internalCatalog(ctx, "DeleteTable", &s3tables.DeleteTableRequest{
 				TableBucketARN: s.s3tablesArn(arns.bucket),
@@ -995,14 +1277,26 @@ func (s *Server) handleCreateIndex(w http.ResponseWriter, r *http.Request) {
 		} else if gerr != nil {
 			glog.Errorf("S3 Vectors: rollback lookup for %s/%s failed: %v", arns.bucket, arns.index, gerr)
 		}
-		vectorErr(w, err)
+		vectorErr(w, r, arns, err)
+		return
+	}
+	delete(metadata, "initializing")
+	metadataJSON, _ := json.Marshal(metadata)
+	if err := s.internalCatalog(r.Context(), "UpdateTable", &s3tables.UpdateTableRequest{
+		TableBucketARN: s.s3tablesArn(arns.bucket),
+		Namespace:      []string{indexNamespace},
+		Name:           arns.index,
+		VersionToken:   versionToken,
+		Metadata:       &s3tables.TableMetadata{FullMetadata: metadataJSON},
+	}, nil); err != nil {
+		catalogErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, &CreateIndexResponse{IndexArn: s.indexArn(arns.bucket, arns.index)})
 }
 
 // recordNonce and recordVersionToken read the catalog record's internal
-// bookkeeping for the create-index rollback.
+// bookkeeping for the create-index rollback and DeleteIndex.
 func recordNonce(record map[string]interface{}) string {
 	if meta, ok := record["metadata"].(map[string]interface{}); ok {
 		if fm, ok := meta["fullMetadata"].(map[string]interface{}); ok {
@@ -1032,7 +1326,7 @@ func indexFromRecord(s *Server, bucket, name string, m map[string]interface{}) *
 			var dim float64
 			fmt.Sscan(fmt.Sprint(fm["dimension"]), &dim)
 			idx.Dimension = int32(dim)
-			idx.DistanceMetric = fmt.Sprint(fm["distanceMetric"])
+			idx.DistanceMetric = strings.ToLower(fmt.Sprint(fm["distanceMetric"]))
 			switch keys := fm["nonFilterableMetadataKeys"].(type) {
 			case string:
 				var list []string
@@ -1060,7 +1354,7 @@ func (s *Server) handleGetIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1088,7 +1382,7 @@ func (s *Server) handleListIndexes(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := bucketARNs(req.VectorBucketName, req.VectorBucketArn)
+	arns, err := s.bucketARNs(req.VectorBucketName, req.VectorBucketArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1149,12 +1443,13 @@ func (s *Server) handleDeleteIndex(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:DeleteIndex", arns.bucket, arns.index); err != nil {
+	bucketRecord, err := s.authorizeVector(r.Context(), r, "s3vectors:DeleteIndex", arns.bucket, arns.index)
+	if err != nil {
 		catalogErr(w, err)
 		return
 	}
@@ -1178,10 +1473,13 @@ func (s *Server) handleDeleteIndex(w http.ResponseWriter, r *http.Request) {
 	// Deleting the catalog record is the delete: the catalog purges the
 	// dataset under the index's location along with the entry.
 	var resp map[string]interface{}
-	err = s.internalCatalog(r.Context(), "DeleteTable", &s3tables.DeleteTableRequest{
+	// The token limits the delete to the record checked above, and the bound
+	// bucket to the one authorized.
+	err = s.internalCatalog(s3tables.WithTableBucketCreatedAt(r.Context(), bucketRecord.CreatedAt), "DeleteTable", &s3tables.DeleteTableRequest{
 		TableBucketARN: s.s3tablesArn(arns.bucket),
 		Namespace:      []string{indexNamespace},
 		Name:           arns.index,
+		VersionToken:   recordVersionToken(record),
 	}, &resp)
 	if err != nil {
 		catalogErr(w, err)
@@ -1210,7 +1508,7 @@ func (s *Server) handlePutVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1231,10 +1529,10 @@ func (s *Server) handlePutVectors(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	dimension := indexFromRecord(s, arns.bucket, arns.index, record).Dimension
+	index := indexFromRecord(s, arns.bucket, arns.index, record)
 	vectors := make([]*vector_pb.Vector, 0, len(req.Vectors))
 	for _, v := range req.Vectors {
-		pbVector, err := toPutVector(v, dimension)
+		pbVector, err := toPutVector(v, index.Dimension, index.MetadataConfiguration)
 		if err != nil {
 			writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 			return
@@ -1246,18 +1544,24 @@ func (s *Server) handlePutVectors(w http.ResponseWriter, r *http.Request) {
 		Vectors: vectors,
 	})
 	if err != nil {
-		vectorErr(w, err)
+		vectorErr(w, r, arns, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, &PutVectorsResponse{})
 }
 
-func toPutVector(v *PutInputVector, dimension int32) (*vector_pb.Vector, error) {
+func toPutVector(v *PutInputVector, dimension int32, cfg *MetadataConfiguration) (*vector_pb.Vector, error) {
 	if v == nil {
 		return nil, fmt.Errorf("vectors contains a null element")
 	}
 	if v.Key == "" {
 		return nil, fmt.Errorf("vector key must not be empty")
+	}
+	if n := utf8.RuneCountInString(v.Key); n > vectorKeyMaxLength {
+		return nil, fmt.Errorf("vector key is %d characters, the maximum is %d", n, vectorKeyMaxLength)
+	}
+	if err := checkVectorMetadata(v.Key, v.Metadata, cfg); err != nil {
+		return nil, err
 	}
 	metadata, err := metadataStruct(v.Metadata)
 	if err != nil {
@@ -1288,13 +1592,26 @@ func toOutputVectors(vectors []*vector_pb.Vector, returnData, returnMetadata boo
 	return out
 }
 
+// vectorKeysBounds enforces the AWS 1..max key list window; GetVectors is
+// capped lower than a PutVectors or DeleteVectors batch.
+func vectorKeysBounds(keys []string, max int) error {
+	if len(keys) == 0 || len(keys) > max {
+		return fmt.Errorf("keys must be between 1 and %d", max)
+	}
+	return nil
+}
+
 func (s *Server) handleGetVectors(w http.ResponseWriter, r *http.Request) {
 	var req GetVectorsRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	if err := vectorKeysBounds(req.Keys, vectorsMaxGetKeys); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1314,7 +1631,7 @@ func (s *Server) handleGetVectors(w http.ResponseWriter, r *http.Request) {
 		ReturnMetadata: req.ReturnMetadata,
 	})
 	if err != nil {
-		vectorErr(w, err)
+		vectorErr(w, r, arns, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, &GetVectorsResponse{
@@ -1328,7 +1645,11 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	if err := listVectorsBounds(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1341,49 +1662,51 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 		catalogErr(w, err)
 		return
 	}
-	if req.MaxResults < 0 {
-		writeError(w, http.StatusBadRequest, "ValidationException", "maxResults must be non-negative")
-		return
+	maxResults := 0
+	if req.MaxResults != nil {
+		maxResults = *req.MaxResults
 	}
 	// AWS exposes a static split: segmentIndex/segmentCount divides the full
-	// listing. The engine service does not know AWS segments, so page through
-	// the index here and keep only the caller's share — O(index) per call,
-	// acceptable for the MVP. The engine's next_token is a row offset, so the
-	// caller's token is the offset to resume scanning from.
-	if req.SegmentCount > 0 {
-		if req.SegmentIndex < 0 || req.SegmentIndex >= req.SegmentCount {
-			writeError(w, http.StatusBadRequest, "ValidationException", "segmentIndex must be in [0, segmentCount)")
+	// listing. A segment is the rows whose position modulo segmentCount is
+	// segmentIndex, and its token is the row position to resume from.
+	var offset uint64
+	if req.SegmentCount != nil && req.NextToken != "" {
+		var err error
+		if offset, err = strconv.ParseUint(req.NextToken, 10, 64); err != nil {
+			writeError(w, http.StatusBadRequest, "ValidationException", "invalid nextToken")
 			return
 		}
-		var offset uint64
-		if req.NextToken != "" {
-			var err error
-			if offset, err = strconv.ParseUint(req.NextToken, 10, 64); err != nil {
-				writeError(w, http.StatusBadRequest, "ValidationException", "invalid nextToken")
-				return
-			}
-		}
-		out, nextToken, err := s.listSegmentVectors(r.Context(), tableID(arns.bucket, arns.index),
-			offset, req.MaxResults, uint64(req.SegmentCount), uint64(req.SegmentIndex), req.ReturnData, req.ReturnMetadata)
+	}
+	listReq := &vector_pb.ListVectorsRequest{
+		Table:          tableID(arns.bucket, arns.index),
+		MaxResults:     uint32(maxResults),
+		NextToken:      req.NextToken,
+		ReturnData:     req.ReturnData,
+		ReturnMetadata: req.ReturnMetadata,
+	}
+	if req.SegmentCount != nil {
+		listReq.SegmentCount = uint32(*req.SegmentCount)
+		listReq.SegmentIndex = uint32(*req.SegmentIndex)
+	}
+	resp, err := s.vectors.ListVectors(r.Context(), listReq)
+	if err != nil {
+		vectorErr(w, r, arns, err)
+		return
+	}
+	// An engine that predates segment_count lists every row; page through
+	// it here, starting with the page already read, and keep only the
+	// caller's share.
+	if req.SegmentCount != nil && !resp.Segmented {
+		out, nextToken, err := s.listSegmentVectors(r.Context(), listReq.Table,
+			offset, maxResults, uint64(*req.SegmentCount), uint64(*req.SegmentIndex), req.ReturnData, req.ReturnMetadata, resp)
 		if err != nil {
-			vectorErr(w, err)
+			vectorErr(w, r, arns, err)
 			return
 		}
 		writeJSON(w, http.StatusOK, &ListVectorsResponse{
 			NextToken: nextToken,
 			Vectors:   toOutputVectors(out, req.ReturnData, req.ReturnMetadata),
 		})
-		return
-	}
-	resp, err := s.vectors.ListVectors(r.Context(), &vector_pb.ListVectorsRequest{
-		Table:          tableID(arns.bucket, arns.index),
-		MaxResults:     uint32(req.MaxResults),
-		NextToken:      req.NextToken,
-		ReturnData:     req.ReturnData,
-		ReturnMetadata: req.ReturnMetadata,
-	})
-	if err != nil {
-		vectorErr(w, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, &ListVectorsResponse{
@@ -1393,20 +1716,44 @@ func (s *Server) handleListVectors(w http.ResponseWriter, r *http.Request) {
 }
 
 // The page constants mirror the engine's page sizing so a segmented listing
-// pages like a plain one does; vectorsMaxTopK is the AWS QueryVectors limit.
+// pages like a plain one does; vectorsMaxPage is also the AWS ListVectors
+// maxResults cap, and vectorsMaxTopK the AWS QueryVectors limit.
 const (
 	vectorsDefaultPage = 500
+	vectorsMaxGetKeys  = 100
 	vectorsMaxPutBatch = 500
 	vectorsMaxPage     = 1000
 	vectorsMaxListPage = 500
 	vectorsMaxTopK     = 10000
+	vectorsMaxSegments = 16
 )
+
+// listVectorsBounds enforces the AWS ListVectors windows: maxResults 1..1000,
+// segmentCount 1..16, and segmentIndex below it, the two given together.
+func listVectorsBounds(req *ListVectorsRequest) error {
+	if req.MaxResults != nil && (*req.MaxResults < 1 || *req.MaxResults > vectorsMaxPage) {
+		return fmt.Errorf("maxResults must be between 1 and %d", vectorsMaxPage)
+	}
+	if (req.SegmentCount == nil) != (req.SegmentIndex == nil) {
+		return fmt.Errorf("segmentCount and segmentIndex must be specified together")
+	}
+	if req.SegmentCount == nil {
+		return nil
+	}
+	if *req.SegmentCount < 1 || *req.SegmentCount > vectorsMaxSegments {
+		return fmt.Errorf("segmentCount must be between 1 and %d", vectorsMaxSegments)
+	}
+	if *req.SegmentIndex < 0 || *req.SegmentIndex >= *req.SegmentCount {
+		return fmt.Errorf("segmentIndex must be in [0, segmentCount)")
+	}
+	return nil
+}
 
 // listSegmentVectors scans the index from offset, keeping the rows that fall
 // in the caller's segment until limit are collected or the index runs out.
 // The engine's next_token is a row offset, so the returned token is the offset
-// scanning resumes from.
-func (s *Server) listSegmentVectors(ctx context.Context, table *vector_pb.Table, offset uint64, maxResults int, segmentCount, segmentIndex uint64, returnData, returnMetadata bool) ([]*vector_pb.Vector, string, error) {
+// scanning resumes from. A non-nil first is the engine page at offset.
+func (s *Server) listSegmentVectors(ctx context.Context, table *vector_pb.Table, offset uint64, maxResults int, segmentCount, segmentIndex uint64, returnData, returnMetadata bool, first *vector_pb.ListVectorsResponse) ([]*vector_pb.Vector, string, error) {
 	limit := maxResults
 	if limit <= 0 {
 		limit = vectorsDefaultPage
@@ -1417,15 +1764,20 @@ func (s *Server) listSegmentVectors(ctx context.Context, table *vector_pb.Table,
 	nextToken := ""
 	token := strconv.FormatUint(offset, 10)
 	for {
-		page, err := s.vectors.ListVectors(ctx, &vector_pb.ListVectorsRequest{
-			Table:          table,
-			MaxResults:     vectorsMaxPage,
-			NextToken:      token,
-			ReturnData:     returnData,
-			ReturnMetadata: returnMetadata,
-		})
-		if err != nil {
-			return nil, "", err
+		page := first
+		first = nil
+		if page == nil {
+			var err error
+			page, err = s.vectors.ListVectors(ctx, &vector_pb.ListVectorsRequest{
+				Table:          table,
+				MaxResults:     vectorsMaxPage,
+				NextToken:      token,
+				ReturnData:     returnData,
+				ReturnMetadata: returnMetadata,
+			})
+			if err != nil {
+				return nil, "", err
+			}
 		}
 		base := offset
 		offset += uint64(len(page.Vectors))
@@ -1456,7 +1808,11 @@ func (s *Server) handleDeleteVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	if err := vectorKeysBounds(req.Keys, vectorsMaxPutBatch); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1474,7 +1830,7 @@ func (s *Server) handleDeleteVectors(w http.ResponseWriter, r *http.Request) {
 		Keys:  req.Keys,
 	})
 	if err != nil {
-		vectorErr(w, err)
+		vectorErr(w, r, arns, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, &DeleteVectorsResponse{})
@@ -1532,6 +1888,9 @@ func filterExpr(filter map[string]interface{}) (string, error) {
 			if !ok {
 				return "", fmt.Errorf("%s expects a list", key)
 			}
+			if len(sub) == 0 {
+				return "", fmt.Errorf("%s expects a non-empty list", key)
+			}
 			exprs := make([]string, 0, len(sub))
 			for _, item := range sub {
 				m, ok := item.(map[string]interface{})
@@ -1541,6 +1900,9 @@ func filterExpr(filter map[string]interface{}) (string, error) {
 				e, err := filterExpr(m)
 				if err != nil {
 					return "", err
+				}
+				if e == "" {
+					return "", fmt.Errorf("%s expects non-empty objects", key)
 				}
 				exprs = append(exprs, e)
 			}
@@ -1621,16 +1983,12 @@ func fieldClause(field string, cond interface{}) (string, error) {
 					return "", fmt.Errorf("$exists expects a boolean")
 				}
 			case "$eq", "$ne":
-				lit, err := sqlLiteral(operand)
-				if err != nil {
-					return "", err
-				}
-				match, err := fieldMatch(field, operand, "= "+lit)
+				match, err := equalMatch(field, operand)
 				if err != nil {
 					return "", err
 				}
 				if op == "$ne" {
-					match = "NOT COALESCE(" + match + ", false)"
+					match = "NOT " + match
 				}
 				parts = append(parts, match)
 			case "$in", "$nin":
@@ -1646,20 +2004,36 @@ func fieldClause(field string, cond interface{}) (string, error) {
 					}
 					continue
 				}
-				// Members may mix types; each extractor only sees its own. A
-				// member whose typed extractor returns NULL must not let NOT
+				// Members may mix types; each extractor only sees its own, so
+				// members sharing one go into a single IN that reads the field
+				// once. A group whose extractor returns NULL must not let NOT
 				// invert NULL into NULL under $nin, so every group coalesces.
-				var groups []string
+				var cols []string
+				members := map[string][]string{}
 				for _, item := range list {
 					lit, err := sqlLiteral(item)
 					if err != nil {
 						return "", err
 					}
-					g, err := fieldMatch(field, item, "in ("+lit+")")
+					col, err := fieldAccess(field, item)
 					if err != nil {
 						return "", err
 					}
-					groups = append(groups, fmt.Sprintf("COALESCE(%s, false)", g))
+					if _, seen := members[col]; !seen {
+						cols = append(cols, col)
+					}
+					members[col] = append(members[col], lit)
+				}
+				groups := make([]string, 0, len(cols))
+				for _, col := range cols {
+					groups = append(groups, fmt.Sprintf("COALESCE(%s in (%s), false)", col, strings.Join(members[col], ", ")))
+				}
+				for _, item := range list {
+					element, err := elementMatch(field, item)
+					if err != nil {
+						return "", err
+					}
+					groups = append(groups, element)
 				}
 				expr := "(" + strings.Join(groups, " OR ") + ")"
 				if op == "$nin" {
@@ -1684,18 +2058,48 @@ func fieldClause(field string, cond interface{}) (string, error) {
 				return "", fmt.Errorf("unsupported operator %s", op)
 			}
 		}
+		if len(parts) == 0 {
+			return "", fmt.Errorf("%s expects at least one operator", field)
+		}
 		return strings.Join(parts, " AND "), nil
 	default:
-		lit, err := sqlLiteral(cond)
-		if err != nil {
-			return "", err
-		}
-		return fieldMatch(field, cond, "= "+lit)
+		return equalMatch(field, cond)
 	}
 }
 
+// equalMatch renders "field equals operand": the stored value itself or, as
+// AWS documents for $eq, any element of a stored array.
+func equalMatch(field string, operand interface{}) (string, error) {
+	lit, err := sqlLiteral(operand)
+	if err != nil {
+		return "", err
+	}
+	match, err := fieldMatch(field, operand, "= "+lit)
+	if err != nil {
+		return "", err
+	}
+	element, err := elementMatch(field, operand)
+	if err != nil {
+		return "", err
+	}
+	return "(COALESCE(" + match + ", false) OR " + element + ")", nil
+}
+
+// elementMatch renders "the array stored at field holds operand". The engine
+// compares the elements as typed JSON values, so 1 does not match "1".
+func elementMatch(field string, operand interface{}) (string, error) {
+	var b strings.Builder
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(operand); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("COALESCE(json_array_contains(`metadata`, '%s', '%s'), false)",
+		sqlEscape(existsPath(field)), sqlEscape(strings.TrimSuffix(b.String(), "\n"))), nil
+}
+
 // jsonbString renders s as the JSON text json_extract returns for a stored
-// string: quoted, with the same escapes the jsonb serializer emits.
+// string: quoted, with the escapes serde_json emits.
 func jsonbString(s string) string {
 	var b strings.Builder
 	b.WriteByte('"')
@@ -1711,11 +2115,13 @@ func jsonbString(s string) string {
 			b.WriteString(`\r`)
 		case '\t':
 			b.WriteString(`\t`)
-		case 0:
-			b.WriteString(`\0`)
+		case '\b':
+			b.WriteString(`\b`)
+		case '\f':
+			b.WriteString(`\f`)
 		default:
-			if r < 0x20 || (r >= 0x7f && r <= 0x9f) {
-				fmt.Fprintf(&b, `\u{%x}`, r)
+			if r < 0x20 {
+				fmt.Fprintf(&b, `\u%04x`, r)
 			} else {
 				b.WriteRune(r)
 			}
@@ -1741,12 +2147,17 @@ func sqlLiteral(v interface{}) (string, error) {
 }
 
 func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
+	indexedOnly, err := searchMode(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
+		return
+	}
 	var req QueryVectorsRequest
 	if err := readJSON(r, &req); err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	arns, err := resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
+	arns, err := s.resolveIndexARNs(req.VectorBucketName, req.VectorBucketArn, req.IndexName, req.IndexArn)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
@@ -1762,6 +2173,10 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 	if req.TopK <= 0 || req.TopK > vectorsMaxTopK {
 		writeError(w, http.StatusBadRequest, "ValidationException",
 			fmt.Sprintf("topK must be between 1 and %d", vectorsMaxTopK))
+		return
+	}
+	if err := checkFilterConstraints(req.Filter); err != nil {
+		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
 	if _, err := s.authorizeVector(r.Context(), r, "s3vectors:QueryVectors", arns.bucket, arns.index); err != nil {
@@ -1790,23 +2205,28 @@ func (s *Server) handleQueryVectors(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "ValidationException", err.Error())
 		return
 	}
-	resp, err := s.vectors.QueryVectors(r.Context(), &vector_pb.QueryVectorsRequest{
+	resp, err := s.queryVectors(w, r, &vector_pb.QueryVectorsRequest{
 		Table:          tableID(arns.bucket, arns.index),
 		QueryVector:    queryVector,
 		TopK:           uint32(req.TopK),
 		Filter:         filter,
 		ReturnMetadata: req.ReturnMetadata,
 		ReturnDistance: req.ReturnDistance,
-	})
+	}, indexedOnly)
 	if err != nil {
-		vectorErr(w, err)
+		vectorErr(w, r, arns, err)
 		return
 	}
 	out := &QueryVectorsResponse{DistanceMetric: metric, Vectors: []*QueryOutputVector{}}
 	for _, v := range resp.Vectors {
 		o := &QueryOutputVector{Key: v.Key}
 		if req.ReturnDistance {
-			o.Distance = &v.Distance
+			d := v.Distance
+			if metric == "euclidean" {
+				// Lance's L2 distance is the square of the Euclidean distance.
+				d = float32(math.Sqrt(math.Max(0, float64(d))))
+			}
+			o.Distance = &d
 		}
 		if req.ReturnMetadata {
 			o.Metadata = structToMap(v.Metadata)

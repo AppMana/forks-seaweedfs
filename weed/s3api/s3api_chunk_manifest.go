@@ -35,21 +35,22 @@ func (s3a *S3ApiServer) saveManifestChunk(filePath string, bucket string, ttlSec
 // manifestizeChunks folds a large flat chunk list into manifest chunks. A
 // failed fold falls back to the flat list, which is still a correct object.
 func (s3a *S3ApiServer) manifestizeChunks(filePath string, bucket string, ttlSec int32, chunks []*filer_pb.FileChunk) []*filer_pb.FileChunk {
-	folded, err := filer.MaybeManifestize(s3a.saveManifestChunk(filePath, bucket, ttlSec), s3a.deleteOrphanedChunks, chunks)
+	folded, err := filer.MaybeManifestize(s3a.saveManifestChunk(filePath, bucket, ttlSec), func(orphaned []*filer_pb.FileChunk) { s3a.deleteOrphanedChunks(context.Background(), orphaned) }, chunks)
 	if err != nil {
 		glog.V(0).Infof("MaybeManifestize %s: %v", filePath, err)
 	}
 	return folded
 }
 
-// flattenManifestChunks resolves manifest chunks into flat data chunks,
-// returning the resolved-away manifests for callers that must delete the
-// superseded blobs once they own the data chunks.
+// flattenManifestChunks resolves manifest chunks into flat data chunks, cut to
+// each manifest's span since the flat list no longer carries it, returning the
+// resolved-away manifests for callers that must delete the superseded blobs
+// once they own the data chunks.
 func (s3a *S3ApiServer) flattenManifestChunks(ctx context.Context, entry *filer_pb.Entry) ([]*filer_pb.FileChunk, error) {
 	if entry == nil || !filer.HasChunkManifest(entry.GetChunks()) {
 		return nil, nil
 	}
-	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, s3a.createLookupFileIdFunction(), entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient)
+	dataChunks, manifestChunks, err := filer.ResolveChunkManifest(ctx, s3a.createLookupFileIdFunction(), entry.GetChunks(), 0, math.MaxInt64, s3a.filerClient, true)
 	if err != nil {
 		return nil, err
 	}

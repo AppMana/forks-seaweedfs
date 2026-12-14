@@ -3,9 +3,12 @@ package needle
 import (
 	"bytes"
 	"errors"
+	"os"
+	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/seaweedfs/seaweedfs/weed/storage/backend"
 	. "github.com/seaweedfs/seaweedfs/weed/storage/types"
 )
 
@@ -101,5 +104,49 @@ func TestReadNeedleBodyBytesWrittenNeedles(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestReadNeedleBlobRejectsSizePastInt(t *testing.T) {
+	if strconv.IntSize > 32 {
+		t.Skip("int holds every needle size")
+	}
+	f, err := os.CreateTemp(t.TempDir(), "dat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	datFile := backend.NewDiskFile(f)
+	defer datFile.Close()
+	if _, err := ReadNeedleBlob(datFile, 0, Size(0x7ffffff0), Version3); !errors.Is(err, ErrorSizeInvalid) {
+		t.Fatalf("ReadNeedleBlob: %v, want ErrorSizeInvalid", err)
+	}
+}
+
+func TestReadNeedleDataRejectsDataSizePastBody(t *testing.T) {
+	n := new(Needle)
+	body := []byte{0xff, 0xff, 0xff, 0xff, 0, 0, 0, 0}
+	if err := n.readNeedleDataVersion2(body); !errors.Is(err, ErrorCorrupted) {
+		t.Fatalf("readNeedleDataVersion2: %v, want ErrorCorrupted", err)
+	}
+}
+
+func TestReadNeedleNonDataLastModifiedFlag(t *testing.T) {
+	n := new(Needle)
+	if _, err := n.readNeedleDataVersion2NonData([]byte{FlagHasLastModifiedDate}); err != nil {
+		t.Fatalf("flags with no fields after them: %v", err)
+	}
+	if n.HasLastModifiedDate() {
+		t.Fatal("last modified flag set without a decoded timestamp")
+	}
+	n = new(Needle)
+	if _, err := n.readNeedleDataVersion2NonData([]byte{FlagHasLastModifiedDate, 0, 0}); !errors.Is(err, ErrorCorrupted) {
+		t.Fatalf("truncated timestamp: %v, want ErrorCorrupted", err)
+	}
+	if n.HasLastModifiedDate() {
+		t.Fatal("last modified flag set for a truncated timestamp")
+	}
+	n = new(Needle)
+	if _, err := n.readNeedleDataVersion2NonData([]byte{FlagHasLastModifiedDate, 0, 0, 0, 0, 42}); err != nil || !n.HasLastModifiedDate() || n.LastModified != 42 {
+		t.Fatalf("complete timestamp: err %v flag %v value %d", err, n.HasLastModifiedDate(), n.LastModified)
 	}
 }

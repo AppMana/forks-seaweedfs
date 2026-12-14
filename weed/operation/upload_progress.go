@@ -11,9 +11,6 @@ import (
 	"time"
 )
 
-// ErrUploadStalled is the cause of a write abandoned by a ProgressWatch.
-var ErrUploadStalled = errors.New("upload stalled")
-
 // progressPollInterval is how often a ProgressWatch samples the bytes the
 // peer acknowledged and checks its deadline.
 var progressPollInterval = time.Second

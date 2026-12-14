@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"regexp"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/credential"
@@ -425,8 +426,8 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
 			return
 		}
-		if h.iam.isActionExplicitlyDeniedByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn) {
-			glog.V(2).Infof("AssumeRole: identity policy explicitly denies %s assuming %s", identity.Name, roleArn)
+		if !identity.allowsPermissionBoundary(r, Action(sts.ActionAssumeRole), "", "") || h.iam.isActionExplicitlyDeniedByIAM(r, identity, callerArn, sts.ActionAssumeRole, roleArn) {
+			glog.V(2).Infof("AssumeRole: identity policy denies %s assuming %s", identity.Name, roleArn)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
 				fmt.Errorf("user %s is not authorized to assume role %s", identity.Name, roleArn))
 			return
@@ -436,7 +437,7 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 		// session ends up with an empty role name in its assumed-role ARN.
 		roleArn = h.callerPrincipalArn(identity)
 		glog.V(2).Infof("AssumeRole: no RoleArn provided, defaulting to caller identity: %s", roleArn)
-		if authErr := h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), "", ""); authErr != s3err.ErrNone {
+		if len(identity.permissionBoundary) > 0 || h.iam.VerifyActionPermission(r, identity, Action(sts.ActionAssumeRole), "", "") != s3err.ErrNone {
 			glog.Warningf("AssumeRole: caller %s attempted to assume role without RoleArn and lacks global sts:AssumeRole permission", identity.Name)
 			h.writeSTSErrorResponse(w, r, STSErrAccessDenied, fmt.Errorf("access denied"))
 			return
@@ -454,14 +455,23 @@ func (h *STSHandlers) handleAssumeRole(w http.ResponseWriter, r *http.Request) {
 	// travel into a session the caller assumed for itself — a legacy static admin
 	// carries no IAM policies for such a session to inherit. Assuming a named role
 	// scopes the session to that role's policies, admin caller or not.
-	var modifyClaims func(claims *sts.STSSessionClaims)
-	if assumesSelf && identity.isAdmin() {
-		modifyClaims = func(claims *sts.STSSessionClaims) {
-			if claims.RequestContext == nil {
-				claims.RequestContext = make(map[string]interface{})
-			}
-			claims.RequestContext["is_admin"] = true
+	// The session name is the caller's choice, so the session records the
+	// caller itself as the user it was issued to; an STS session caller
+	// passes on its own user, if it has one.
+	sessionUser := identity.Name
+	if strings.HasPrefix(identity.PrincipalArn, "arn:aws:sts::") {
+		sessionUser, _ = identity.Claims["aws:username"].(string)
+	}
+	sessionIsAdmin := assumesSelf && identity.isAdmin()
+	modifyClaims := func(claims *sts.STSSessionClaims) {
+		claims.ExternalUserId = sessionUser
+		if !sessionIsAdmin {
+			return
 		}
+		if claims.RequestContext == nil {
+			claims.RequestContext = make(map[string]interface{})
+		}
+		claims.RequestContext["is_admin"] = true
 	}
 
 	// Generate common STS components
@@ -712,7 +722,7 @@ func (h *STSHandlers) handleGetFederationToken(w http.ResponseWriter, r *http.Re
 	glog.V(2).Infof("GetFederationToken: caller identity=%s, name=%s", identity.Name, name)
 
 	// Check if the caller is authorized to call GetFederationToken
-	if authErr := h.iam.VerifyActionPermission(r, identity, Action(sts.ActionGetFederationToken), "", ""); authErr != s3err.ErrNone {
+	if len(identity.permissionBoundary) > 0 || h.iam.VerifyActionPermission(r, identity, Action(sts.ActionGetFederationToken), "", "") != s3err.ErrNone {
 		glog.V(2).Infof("GetFederationToken: caller %s is not authorized to call GetFederationToken", identity.Name)
 		h.writeSTSErrorResponse(w, r, STSErrAccessDenied,
 			fmt.Errorf("user %s is not authorized to call GetFederationToken", identity.Name))

@@ -2,8 +2,11 @@ package filer
 
 import (
 	"container/heap"
+	"net/http"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/pb/volume_server_pb"
 )
 
 func TestDeletionRetryQueue_AddAndRetrieve(t *testing.T) {
@@ -102,49 +105,41 @@ func TestDeletionRetryQueue_OverflowProtection(t *testing.T) {
 
 func TestDeletionRetryQueue_MaxAttemptsReached(t *testing.T) {
 	queue := NewDeletionRetryQueue()
-
-	// Add item
 	queue.AddOrUpdate("file1", "error", 0)
 
-	// Manually set retry count to max
+	makeReady := func() {
+		queue.lock.Lock()
+		defer queue.lock.Unlock()
+		item, exists := queue.itemIndex["file1"]
+		if !exists {
+			t.Fatal("Item not found in queue")
+		}
+		item.NextRetryAt = time.Now().Add(-1 * time.Second)
+		heap.Fix(&queue.heap, item.heapIndex)
+	}
+
 	queue.lock.Lock()
-	item, exists := queue.itemIndex["file1"]
-	if !exists {
-		queue.lock.Unlock()
-		t.Fatal("Item not found in queue")
-	}
-	item.RetryCount = MaxRetryAttempts
-	item.NextRetryAt = time.Now().Add(-1 * time.Second) // Ready now
-	heap.Fix(&queue.heap, item.heapIndex)
+	queue.itemIndex["file1"].RetryCount = MaxRetryAttempts
 	queue.lock.Unlock()
+	makeReady()
 
-	// Try to get ready items - should be returned for the last retry (attempt #10)
-	readyItems, _ := queue.GetReadyItems(10)
-	if len(readyItems) != 1 {
-		t.Fatalf("Expected 1 item for last retry, got %d", len(readyItems))
+	// The last backed-off retry, then one attempt from each dead letter queue.
+	for _, wantDelay := range []time.Duration{DeadLetterRetryDelay, DeadLetterFinalRetryDelay, 0} {
+		readyItems, expired := queue.GetReadyItems(10)
+		if len(readyItems) != 1 || len(expired) != 0 {
+			t.Fatalf("Expected 1 ready item, got %d ready and %d expired", len(readyItems), len(expired))
+		}
+		queue.RequeueForRetry(readyItems[0], "still offline")
+		if delay := time.Until(readyItems[0].NextRetryAt); delay > wantDelay || delay < wantDelay-time.Minute {
+			t.Fatalf("attempt %d: expected next retry in ~%v, got %v", readyItems[0].RetryCount, wantDelay, delay)
+		}
+		makeReady()
 	}
 
-	// Requeue it, which will increment its retry count beyond the max
-	queue.RequeueForRetry(readyItems[0], "final error")
-
-	// Manually make it ready again
-	queue.lock.Lock()
-	item, exists = queue.itemIndex["file1"]
-	if !exists {
-		queue.lock.Unlock()
-		t.Fatal("Item not found in queue after requeue")
+	readyItems, expired := queue.GetReadyItems(10)
+	if len(readyItems) != 0 || len(expired) != 1 {
+		t.Errorf("Expected the item to be dropped after the dead letter queues, got %d ready and %d expired", len(readyItems), len(expired))
 	}
-	item.NextRetryAt = time.Now().Add(-1 * time.Second)
-	heap.Fix(&queue.heap, item.heapIndex)
-	queue.lock.Unlock()
-
-	// Now it should be discarded (retry count is 11, exceeds max of 10)
-	readyItems, _ = queue.GetReadyItems(10)
-	if len(readyItems) != 0 {
-		t.Errorf("Expected 0 items (max attempts exceeded), got %d", len(readyItems))
-	}
-
-	// Should be removed from queue
 	if queue.Size() != 0 {
 		t.Errorf("Expected queue size 0 after max attempts exceeded, got %d", queue.Size())
 	}
@@ -192,6 +187,10 @@ func TestIsRetryableError(t *testing.T) {
 		{"service unavailable", true, "service unavailable"},
 		{"i/o timeout", true, "I/O timeout"},
 		{"broken pipe", true, "broken pipe"},
+		{"replication locations [1] is less than volume 9 replication copy count [2]", true, "replica offline"},
+		{"write /data/9.dat: no space left on device", true, "disk full"},
+		{"No space left on device (os error 28)", true, "disk full (rust)"},
+		{"rpc error: code = Unknown desc = volume server 10.0.0.2:8080 is in maintenance mode", true, "maintenance mode"},
 		{"not found", false, "not found (not retryable)"},
 		{"invalid file id", false, "invalid input (not retryable)"},
 		{"", false, "empty error"},
@@ -203,6 +202,22 @@ func TestIsRetryableError(t *testing.T) {
 			t.Errorf("%s: expected retryable=%v, got %v for error: %q",
 				tc.description, tc.retryable, result, tc.error)
 		}
+	}
+}
+
+// One replica took the delete and the other is in maintenance mode: the delete
+// must be retried, or the second replica keeps the needle live for good.
+func TestClassifyDeletionOutcome_ReplicaInMaintenanceMode(t *testing.T) {
+	fid := "3,01637037d6"
+	results := map[string][]*volume_server_pb.DeleteResult{
+		fid: {
+			{FileId: fid, Status: http.StatusAccepted, Size: 1024},
+			{FileId: fid, Status: http.StatusInternalServerError,
+				Error: "rpc error: code = Unknown desc = volume server 10.0.0.2:8080 is in maintenance mode"},
+		},
+	}
+	if got := classifyDeletionOutcome(fid, results, false); got.status != deletionOutcomeRetryable {
+		t.Errorf("expected %s, got %s (%s)", deletionOutcomeRetryable, got.status, got.errorMsg)
 	}
 }
 

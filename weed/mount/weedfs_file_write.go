@@ -10,6 +10,14 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// isAppendWrite honors current F_SETFL flags; adapters without flags use the open.
+func (wfs *WFS) isAppendWrite(in *fuse.WriteIn) bool {
+	if in.Flags != 0 {
+		return in.Flags&syscall.O_APPEND != 0
+	}
+	return wfs.fhMap.isAppendHandle(FileHandleId(in.Fh))
+}
+
 /**
  * Write data
  *
@@ -56,26 +64,48 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 
 	fhActiveLock := fh.wfs.fhLockTable.AcquireLock("Write", fh.fh, util.ExclusiveLock)
 	defer fh.wfs.fhLockTable.ReleaseLock(fh.fh, fhActiveLock)
+	if wfs.shuttingDown.Load() {
+		return 0, fuse.EIO
+	}
 
 	entry := fh.GetEntry()
 	if entry == nil {
 		return 0, fuse.OK
 	}
 
-	offset := int64(in.Offset)
-	oldFileSize := int64(entry.Attributes.FileSize)
-	newFileSize := max(offset+int64(len(data)), oldFileSize)
-
-	// A poisoned upload pipeline (for example, exhausted volume slots) can
-	// reject this write without accepting any data. Do not destroy inline
-	// content, enlarge the file, or charge quota for a rejected write.
-	if err := fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs); err != nil {
-		glog.Errorf("AddPage error: %v", err)
+	// The bytes the filer kept inside the entry, as a write before this one.
+	if err := fh.bufferInlineContent(entry.Entry, tsNs); err != nil {
+		glog.Errorf("%v", err)
 		return 0, writeErrorToFuseStatus(err)
 	}
 
-	entry.Content = nil
+	// Size and times cover only the bytes buffered, or the next flush
+	// publishes a hole where the data should be. A partly buffered write
+	// is reported as a short write, or as an error to kernel writeback,
+	// which ignores the count.
+	offset := int64(in.Offset)
+	buffered, err := fh.dirtyPages.AddPage(offset, data, fh.dirtyPages.writerPattern.IsSequentialMode(), tsNs)
+	if err != nil {
+		glog.Errorf("AddPage error: %v", err)
+		if buffered == 0 {
+			return 0, writeErrorToFuseStatus(err)
+		}
+		data = data[:buffered]
+	}
+	fh.pageWrites.Add(1)
+
+	// Only an append past all locally owned bytes needs the stored EOF guard.
+	if in.Offset > entry.Attributes.FileSize && wfs.isAppendWrite(in) {
+		if !fh.pendingAppend || in.Offset < fh.pendingAppendOffset {
+			fh.pendingAppendOffset = in.Offset
+		}
+		fh.pendingAppend = true
+	}
+	oldFileSize := int64(entry.Attributes.FileSize)
+	newFileSize := max(offset+int64(len(data)), oldFileSize)
+
 	entry.Attributes.FileSize = uint64(newFileSize)
+	entry.Attributes.Md5 = nil
 
 	// POSIX: writes update mtime and ctime. Stamp the entry now so the
 	// flush path persists the write time rather than overwriting any
@@ -100,12 +130,20 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 	}
 
 	fh.dirtyMetadata = true
+	fh.dirtyContent = true
 
 	// Invalidate the mtime cache so the next Open will not set FOPEN_KEEP_CACHE.
 	wfs.invalidateOpenMtimeCache(in.NodeId)
 
-	// POSIX: clear SUID/SGID bits on write by non-root users.
-	if in.Uid != 0 {
+	// POSIX: a write by a caller other than root clears the SUID and SGID
+	// bits. For an unknown caller the kernel decides: it clears the bits
+	// itself before a buffered write, and flags a direct I/O write by a
+	// caller without CAP_FSETID.
+	if in.Uid == unknownCallerId {
+		if in.WriteFlags&fuse.WRITE_KILL_SUIDGID != 0 {
+			entry.Attributes.FileMode &^= 0o6000
+		}
+	} else if in.Uid != 0 {
 		entry.Attributes.FileMode &^= 0o6000
 	}
 
@@ -114,5 +152,8 @@ func (wfs *WFS) Write(cancel <-chan struct{}, in *fuse.WriteIn, data []byte) (wr
 		fh.mirrorFile.WriteAt(data, offset)
 	}
 
+	if err != nil && in.WriteFlags&fuse.WRITE_CACHE != 0 {
+		return 0, writeErrorToFuseStatus(err)
+	}
 	return written, fuse.OK
 }

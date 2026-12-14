@@ -34,7 +34,7 @@ func TestSaveEntryNoChangeAckPreservesCaseFoldListing(t *testing.T) {
 	if err := wfs.applyLocalMetadataEvent(context.Background(), event); err != nil {
 		t.Fatal(err)
 	}
-	if code := wfs.saveEntry("/.git", proto.Clone(entry).(*filer_pb.Entry)); code != fuse.OK {
+	if code := wfs.saveEntry("/.git", proto.Clone(entry).(*filer_pb.Entry), false); code != fuse.OK {
 		t.Fatalf("saveEntry: %v", code)
 	}
 	found := false

@@ -15,17 +15,39 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
+// RowKey is the primary key of a row: an entry's directory and name, or the
+// split of a key-value key that GenDirAndName makes.
+type RowKey struct {
+	DirHash   int64
+	Name      string
+	Directory string
+}
+
+func EntryRowKey(dir, name string) RowKey {
+	return RowKey{DirHash: util.HashStringToLong(dir), Name: name, Directory: dir}
+}
+
+// Args returns the key's values in (dirhash, name, directory) order, then extra.
+func (k RowKey) Args(extra ...interface{}) []interface{} {
+	return append([]interface{}{k.DirHash, k.Name, k.Directory}, extra...)
+}
+
+// SqlGenerator returns each statement together with its arguments.
 type SqlGenerator interface {
-	GetSqlInsert(tableName string) string
-	GetSqlUpdate(tableName string) string
-	GetSqlFind(tableName string) string
-	GetSqlDelete(tableName string) string
-	GetSqlDeleteFolderChildren(tableName string) string
-	GetSqlListExclusive(tableName string) string
-	GetSqlListInclusive(tableName string) string
+	GetSqlInsert(tableName string, key RowKey, meta []byte) (string, []interface{})
+	GetSqlUpdate(tableName string, key RowKey, meta []byte) (string, []interface{})
+	GetSqlFind(tableName string, key RowKey) (string, []interface{})
+	// GetSqlFindBatch selects name, directory and meta of the rows of keys.
+	GetSqlFindBatch(tableName string, keys []RowKey) (string, []interface{})
+	GetSqlDelete(tableName string, key RowKey) (string, []interface{})
+	GetSqlDeleteFolderChildren(tableName string, dir string) (string, []interface{})
+	// GetSqlListExclusive selects name and meta of the entries in dir after
+	// startFileName whose name is LIKE namePattern, in name order.
+	GetSqlListExclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
+	GetSqlListInclusive(tableName string, dir, startFileName, namePattern string, limit int64) (string, []interface{})
 	// GetSqlScanPage returns the query and arguments selecting dirhash, name,
-	// directory and meta of up to limit rows after the (dirhash, name) cursor.
-	GetSqlScanPage(tableName string, dirhash int64, name string, limit int) (string, []interface{})
+	// directory and meta of up to limit rows after the cursor row.
+	GetSqlScanPage(tableName string, after RowKey, limit int) (string, []interface{})
 	GetSqlCreateTable(tableName string) string
 	GetSqlDropTable(tableName string) string
 }
@@ -36,9 +58,13 @@ type AbstractSqlStore struct {
 	KvDB *sql.DB
 	// ScanDB, when set, is the pool snapshot scans run on (SQLite's main pool
 	// is a single connection that a long scan must not hold).
-	ScanDB                 *sql.DB
-	SupportBucketTable     bool
-	SkipDDL                bool
+	ScanDB             *sql.DB
+	SupportBucketTable bool
+	SkipDDL            bool
+	// KvSqlGenerator, when set, keeps the key-value records in KvTable, out
+	// of the entry tables.
+	KvSqlGenerator         SqlGenerator
+	KvTable                string
 	dbs                    map[string]bool
 	dbsLock                sync.Mutex
 	RetryableErrorCallback func(err error) bool
@@ -50,6 +76,9 @@ func (store *AbstractSqlStore) CanDropWholeBucket() bool {
 	return store.SupportBucketTable && !store.SkipDDL
 }
 func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
+	if !isValidBucket(bucket) {
+		return
+	}
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 
@@ -61,6 +90,9 @@ func (store *AbstractSqlStore) OnBucketCreation(bucket string) {
 	store.dbs[bucket] = true
 }
 func (store *AbstractSqlStore) OnBucketDeletion(bucket string) {
+	if !isValidBucket(bucket) {
+		return
+	}
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 
@@ -81,6 +113,15 @@ type TxOrDB interface {
 	QueryRowContext(ctx context.Context, query string, args ...interface{}) *sql.Row
 	QueryContext(ctx context.Context, query string, args ...interface{}) (*sql.Rows, error)
 }
+
+// IsolatesTransactions: entry and KV calls take the sql.Tx their context
+// carries (getTxOrDB, kvDB), and the database keeps a transaction's writes to
+// itself until its commit. Bucket tables are created and dropped outside it.
+func (store *AbstractSqlStore) IsolatesTransactions() bool {
+	return true
+}
+
+var _ filer.IsolatingTransactionStore = (*AbstractSqlStore)(nil)
 
 func (store *AbstractSqlStore) BeginTransaction(ctx context.Context) (context.Context, error) {
 	tx, err := store.DB.BeginTx(ctx, &sql.TxOptions{
@@ -229,13 +270,16 @@ func (store *AbstractSqlStore) InsertEntry(ctx context.Context, entry *filer.Ent
 		if len(entry.GetChunks()) > filer.CountEntryChunksForGzip {
 			meta = util.MaybeGzipData(meta)
 		}
+		key := EntryRowKey(dir, name)
 		sqlInsert := "insert"
-		res, err := db.ExecContext(ctx, store.GetSqlInsert(bucket), util.HashStringToLong(dir), name, dir, meta)
+		sqlText, args := store.GetSqlInsert(bucket, key, meta)
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil && strings.Contains(strings.ToLower(err.Error()), "duplicate entry") {
 			// now the insert failed possibly due to duplication constraints
 			sqlInsert = "falls back to update"
 			glog.V(1).InfofCtx(ctx, "insert %s %s: %v", entry.FullPath, sqlInsert, err)
-			res, err = db.ExecContext(ctx, store.GetSqlUpdate(bucket), meta, util.HashStringToLong(dir), name, dir)
+			sqlText, args = store.GetSqlUpdate(bucket, key, meta)
+			res, err = db.ExecContext(ctx, sqlText, args...)
 		}
 		if err != nil {
 			return fmt.Errorf("%s %s: %w", sqlInsert, entry.FullPath, err)
@@ -273,7 +317,8 @@ func (store *AbstractSqlStore) UpdateEntry(ctx context.Context, entry *filer.Ent
 			return fmt.Errorf("encode %s: %w", entry.FullPath, err)
 		}
 
-		res, err := db.ExecContext(ctx, store.GetSqlUpdate(bucket), meta, util.HashStringToLong(dir), name, dir)
+		sqlText, args := store.GetSqlUpdate(bucket, EntryRowKey(dir, name), meta)
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("update %s: %w", entry.FullPath, err)
 		}
@@ -302,7 +347,8 @@ func (store *AbstractSqlStore) FindEntry(ctx context.Context, fullpath util.Full
 	}
 
 	dir, name := shortPath.DirAndName()
-	row := db.QueryRowContext(ctx, store.GetSqlFind(bucket), util.HashStringToLong(dir), name, dir)
+	sqlText, args := store.GetSqlFind(bucket, EntryRowKey(dir, name))
+	row := db.QueryRowContext(ctx, sqlText, args...)
 
 	var data []byte
 	if err := row.Scan(&data); err != nil {
@@ -333,7 +379,8 @@ func (store *AbstractSqlStore) DeleteEntry(ctx context.Context, fullpath util.Fu
 
 		dir, name := shortPath.DirAndName()
 
-		res, err := db.ExecContext(ctx, store.GetSqlDelete(bucket), util.HashStringToLong(dir), name, dir)
+		sqlText, args := store.GetSqlDelete(bucket, EntryRowKey(dir, name))
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("delete %s: %w", fullpath, err)
 		}
@@ -374,8 +421,9 @@ func (store *AbstractSqlStore) DeleteFolderChildren(ctx context.Context, fullpat
 			}
 		}
 
-		glog.V(4).InfofCtx(ctx, "delete %s SQL %s %d", string(shortPath), store.GetSqlDeleteFolderChildren(bucket), util.HashStringToLong(string(shortPath)))
-		res, err := db.ExecContext(ctx, store.GetSqlDeleteFolderChildren(bucket), util.HashStringToLong(string(shortPath)), string(shortPath))
+		sqlText, args := store.GetSqlDeleteFolderChildren(bucket, string(shortPath))
+		glog.V(4).InfofCtx(ctx, "delete %s SQL %s %v", string(shortPath), sqlText, args)
+		res, err := db.ExecContext(ctx, sqlText, args...)
 		if err != nil {
 			return fmt.Errorf("deleteFolderChildren %s: %w", fullpath, err)
 		}
@@ -410,18 +458,28 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 	if err != nil {
 		return lastFileName, fmt.Errorf("findDB %s : %v", dirPath, err)
 	}
-
-	sqlText := store.GetSqlListExclusive(bucket)
-	if includeStartFile {
-		sqlText = store.GetSqlListInclusive(bucket)
+	if gen, ok := store.SqlGenerator.(PathListSqlGenerator); ok {
+		return store.listDirectoryByPath(ctx, gen, db, bucket, dirPath, shortPath, startFileName, includeStartFile, limit, prefix, eachEntryFunc)
 	}
 
-	rows, err := db.QueryContext(ctx, sqlText, util.HashStringToLong(string(shortPath)), startFileName, string(shortPath), LikePattern(prefix), limit+1)
+	getSqlList := store.GetSqlListExclusive
+	if includeStartFile {
+		getSqlList = store.GetSqlListInclusive
+	}
+	sqlText, args := getSqlList(bucket, string(shortPath), startFileName, LikePattern(prefix), limit+1)
+
+	rows, err := db.QueryContext(ctx, sqlText, args...)
 	if err != nil {
 		return lastFileName, fmt.Errorf("list %s : %v", dirPath, err)
 	}
 	defer rows.Close()
 
+	// A transaction has one connection, and the callback may query on it (a
+	// hard link's KvGet), so its entries are handed over after the rows close.
+	_, inTx := db.(*sql.Tx)
+	var entries []*filer.Entry
+
+	stoppedEarly := false
 	for rows.Next() {
 		var name string
 		var data []byte
@@ -439,6 +497,11 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 			return lastFileName, fmt.Errorf("scan decode %s : %v", entry.FullPath, err)
 		}
 
+		if inTx {
+			entries = append(entries, entry)
+			continue
+		}
+
 		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
 		if resEachEntryFuncErr != nil {
 			err = fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
@@ -446,12 +509,36 @@ func (store *AbstractSqlStore) ListDirectoryPrefixedEntries(ctx context.Context,
 		}
 
 		if !resEachEntryFunc {
+			stoppedEarly = true
 			break
 		}
 
 	}
+	// rows.Next also returns false when the result set fails partway, for
+	// example on a lost connection; that must not read as the end of the
+	// directory. A listing the callback stopped on purpose has no such error
+	// to report (rows.Err would return a canceled context's error instead).
+	if err == nil && !stoppedEarly {
+		if rowsErr := rows.Err(); rowsErr != nil {
+			err = fmt.Errorf("list %s: %w", dirPath, rowsErr)
+		}
+	}
+	if err != nil {
+		return lastFileName, err
+	}
 
-	return lastFileName, err
+	rows.Close()
+	for _, entry := range entries {
+		lastFileName = entry.Name()
+		resEachEntryFunc, resEachEntryFuncErr := eachEntryFunc(entry)
+		if resEachEntryFuncErr != nil {
+			return lastFileName, fmt.Errorf("failed to process eachEntryFunc: %w", resEachEntryFuncErr)
+		}
+		if !resEachEntryFunc {
+			break
+		}
+	}
+	return lastFileName, nil
 }
 
 func (store *AbstractSqlStore) ListDirectoryEntries(ctx context.Context, dirPath util.FullPath, startFileName string, includeStartFile bool, limit int64, eachEntryFunc filer.ListEachEntryFunc) (lastFileName string, err error) {

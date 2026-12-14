@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
@@ -37,15 +36,18 @@ type ReaderCache struct {
 	// file's sections share one cache across concurrent and revisiting reads
 	// (mmap page faults), so dropping a chunk on leave re-downloads it.
 	keepUntilEvicted bool
+	// completions orders finished downloads for eviction: wall clock time ties
+	// within its resolution and can step back.
+	completions atomic.Int64
 }
 
 type SingleChunkCacher struct {
-	completedTimeNew int64
-	readers          int32
-	consumed         int32
-	pins             int32 // streams currently positioned inside this chunk
-	left             int32 // set once the last pinning stream moved on
-	readOnce         int32 // set once a foreground read attaches to this chunk
+	completed int64 // position among the parent's finished downloads, 0 while running
+	readers   int32
+	consumed  int32
+	pins      int32 // streams currently positioned inside this chunk
+	left      int32 // set once the last pinning stream moved on
+	readOnce  int32 // set once a foreground read attaches to this chunk
 	sync.Mutex
 	parent         *ReaderCache
 	scope          *ReaderCache
@@ -61,6 +63,9 @@ type SingleChunkCacher struct {
 	wg             sync.WaitGroup
 	cacheStartedCh chan struct{}
 	done           chan struct{} // signals when download is complete
+	// ctx is cancelled once no reader can use the download, or when it ends
+	ctx    context.Context
+	cancel context.CancelFunc
 }
 
 func NewReaderCache(limit int, chunkCache chunk_cache.ChunkCache, lookupFileIdFn wdclient.LookupFileIdFunctionType, cacheInvalidator CacheInvalidator, budgets ...*ReaderCacheBudget) *ReaderCache {
@@ -151,31 +156,37 @@ func (rc *ReaderCache) scopeDownloaderCountLocked() int {
 	return count
 }
 
-func (rc *ReaderCache) pickOldestVictimLocked(onlyScope *ReaderCache) string {
+func (rc *ReaderCache) pickOldestVictimLocked(onlyScope *ReaderCache, limit int) string {
 	root := rc.rootOrSelf()
-	oldestReadFid, oldestReadTime := "", time.Now().UnixNano()
-	newestPrefetchFid, newestPrefetchTime := "", int64(0)
-	pinnedFid, pinnedTime := "", int64(0)
-	inFlight := 0
+	oldestReadFid, oldestRead := "", int64(0)
+	newestPrefetchFid, newestPrefetch := "", int64(0)
+	pinnedFid, pinnedOldest, pinned, inFlight := "", int64(0), 0, 0
 	for fid, downloader := range root.downloaders {
 		if onlyScope != nil && downloader.scope != onlyScope {
 			continue
 		}
-		completedTime := atomic.LoadInt64(&downloader.completedTimeNew)
-		if completedTime <= 0 {
+		isPinned := atomic.LoadInt32(&downloader.pins) > 0
+		if isPinned {
+			pinned++
+		}
+		completed := atomic.LoadInt64(&downloader.completed)
+		if completed == 0 {
 			inFlight++
 			continue
 		}
-		if atomic.LoadInt32(&downloader.pins) == 0 {
+		if atomic.LoadInt32(&downloader.readers) != 0 {
+			continue
+		}
+		if !isPinned {
 			if !downloader.isUnreadPrefetch() {
-				if completedTime < oldestReadTime {
-					oldestReadFid, oldestReadTime = fid, completedTime
+				if oldestReadFid == "" || completed < oldestRead {
+					oldestReadFid, oldestRead = fid, completed
 				}
-			} else if newestPrefetchFid == "" || completedTime > newestPrefetchTime {
-				newestPrefetchFid, newestPrefetchTime = fid, completedTime
+			} else if newestPrefetchFid == "" || completed > newestPrefetch {
+				newestPrefetchFid, newestPrefetch = fid, completed
 			}
-		} else if pinnedFid == "" || completedTime < pinnedTime {
-			pinnedFid, pinnedTime = fid, completedTime
+		} else if pinnedFid == "" || completed < pinnedOldest {
+			pinnedFid, pinnedOldest = fid, completed
 		}
 	}
 	if oldestReadFid != "" {
@@ -184,7 +195,7 @@ func (rc *ReaderCache) pickOldestVictimLocked(onlyScope *ReaderCache) string {
 	if newestPrefetchFid != "" {
 		return newestPrefetchFid
 	}
-	if inFlight == 0 {
+	if limit <= 0 || pinned >= limit {
 		return pinnedFid
 	}
 	return ""
@@ -255,12 +266,12 @@ func (rc *ReaderCache) maybeCache(ctx context.Context, chunkViews *Interval[*Chu
 			// abort when slots are filled
 			return
 		}
-		if (chunkView.CanRangeFetch() || !rc.budget.canFit(int(chunkView.ChunkSize))) && !chunkView.IsFullChunk() {
-			// the view is clipped to part of the chunk and will be
-			// range-fetched, so prefetching it whole would download bytes
-			// nobody needs; a ciphered or compressed partial view needs
-			// the whole blob anyway and is worth prefetching, but not when
-			// it cannot fit the budget at all
+		if !rc.budget.canFit(int(chunkView.ChunkSize)) || (chunkView.CanRangeFetch() && !chunkView.IsFullChunk()) {
+			// a chunk that cannot fit the budget is only ever range-fetched,
+			// and so is a view clipped to part of the chunk, so prefetching
+			// it whole would download bytes nobody needs; a ciphered or
+			// compressed partial view needs the whole blob anyway and is
+			// worth prefetching
 			continue
 		}
 		if budgetLimit > 0 && pinnedBytes+windowBytes+chunkAlloc > budgetLimit {
@@ -273,7 +284,7 @@ func (rc *ReaderCache) maybeCache(ctx context.Context, chunkViews *Interval[*Chu
 		// glog.V(4).Infof("prefetch %s offset %d", chunkView.FileId, chunkView.ViewOffset)
 		// cache this chunk if not yet
 		shouldCache := chunkView.ChunkSize <= root.chunkCache.GetMaxFilePartSizeInCache()
-		cacher := newSingleChunkCacher(root, rc, chunkView.FileId, chunkView.CipherKey, chunkView.IsGzipped, int(chunkView.ChunkSize), shouldCache)
+		cacher := newSingleChunkCacher(rc, chunkView.FileId, chunkView.CipherKey, chunkView.IsGzipped, int(chunkView.ChunkSize), shouldCache)
 		cacher.isPrefetch = true
 		cacher.wg.Add(1) // the fetch, so destroy() waits even before the goroutine runs
 		root.downloaders[chunkView.FileId] = cacher
@@ -293,22 +304,30 @@ func (rc *ReaderCache) fetchChunkRange(ctx context.Context, buffer []byte, chunk
 	root := rc.rootOrSelf()
 	urlStrings, err := root.lookupFileIdFn(ctx, chunkView.FileId)
 	if err != nil {
-		glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
+		if ctx.Err() == context.Canceled {
+			glog.V(3).InfofCtx(ctx, "operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
+		} else {
+			glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
+		}
 		return 0, err
 	}
 	if rc.budget != nil {
+		// the buffers of hedged requests count against the budget too
 		ctx = util_http.WithScratchBudget(ctx, rc.budget)
 	}
-	return root.fetchChunkDataFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId,
+	fetchFn := root.fetchChunkDataFn
+	if rc.fetchChunkDataFn != nil {
+		fetchFn = rc.fetchChunkDataFn
+	}
+	return fetchFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId,
 		refreshUrls(ctx, root.cacheInvalidator, root.lookupFileIdFn, chunkView.FileId))
 }
 
 // chunkStream is one sequential reader's position in a shared ReaderCache.
 // The chunk it is reading stays pinned until the stream reads it to the end or
 // moves elsewhere, so another stream finishing or leaving the same chunk does
-// not drop the buffer from under it.
+// not drop the buffer from under it. One read at a time moves a stream.
 type chunkStream struct {
-	mu     sync.Mutex // guards cacher; concurrent ReadAt calls on one ChunkReadAt share the stream
 	cacher *SingleChunkCacher
 }
 
@@ -318,6 +337,9 @@ func (rc *ReaderCache) ReadChunkAt(ctx context.Context, buffer []byte, fileId st
 
 func (rc *ReaderCache) readChunkAt(ctx context.Context, stream *chunkStream, buffer []byte, fileId string, cipherKey []byte, isGzipped bool, offset int64, chunkSize int, shouldCache bool) (int, error) {
 	root := rc.rootOrSelf()
+	// A stream reading another chunk has left its own. It is unpinned before
+	// this read makes room, or its pin would count against another stream's chunk.
+	rc.unpin(stream.leave(fileId))
 retry:
 	root.RLock()
 	if cacher, found := root.downloaders[fileId]; found {
@@ -344,13 +366,12 @@ retry:
 		root.RUnlock()
 	}
 
-	if shouldCache || root.lookupFileIdFn == nil {
-		n, err := root.chunkCache.ReadChunkAt(buffer, fileId, uint64(offset))
-		if n > 0 {
-			// Served from the chunk cache: the stream has left its pinned chunk.
-			rc.unpin(stream.detach(nil))
-			return n, err
-		}
+	// shouldCache only admits new downloads: a chunk past the cutoff can still
+	// be cached (uploads on peer-sharing and read-auth mounts cache every chunk).
+	if n, err := root.chunkCache.ReadChunkAt(buffer, fileId, uint64(offset)); n > 0 {
+		// Served from the chunk cache: the stream has left its pinned chunk.
+		rc.unpin(stream.detach())
+		return n, err
 	}
 
 	root.Lock()
@@ -374,7 +395,7 @@ retry:
 	// Enforce per-request / per-session slot limit first so a noisy request
 	// evicts its own completed chunks before affecting other concurrent streams.
 	if rc != root && rc.scopeDownloaderCountLocked() >= rc.limit {
-		if oldestFid := rc.pickOldestVictimLocked(rc); oldestFid != "" {
+		if oldestFid := rc.pickOldestVictimLocked(rc, rc.limit); oldestFid != "" {
 			oldDownloader := root.downloaders[oldestFid]
 			delete(root.downloaders, oldestFid)
 			root.Unlock()
@@ -384,10 +405,10 @@ retry:
 	}
 
 	// Clean up old downloaders at the whole-cache level; prefer one no stream
-	// is positioned in, but fall back to a pinned one so abandoned pins cannot
-	// bypass the limit.
+	// is positioned in, but fall back to a pinned one once pinned ones alone
+	// fill the limit, so abandoned pins cannot bypass it.
 	if len(root.downloaders) >= root.limit {
-		if oldestFid := rc.pickOldestVictimLocked(nil); oldestFid != "" {
+		if oldestFid := rc.pickOldestVictimLocked(nil, root.limit); oldestFid != "" {
 			oldDownloader := root.downloaders[oldestFid]
 			delete(root.downloaders, oldestFid)
 			root.Unlock()
@@ -398,7 +419,7 @@ retry:
 
 	// glog.V(4).Infof("cache1 %s", fileId)
 
-	cacher := newSingleChunkCacher(root, rc, fileId, cipherKey, isGzipped, chunkSize, shouldCache)
+	cacher := newSingleChunkCacher(rc, fileId, cipherKey, isGzipped, chunkSize, shouldCache)
 	atomic.StoreInt32(&cacher.readOnce, 1)
 	cacher.wg.Add(2) // the fetch plus this read, so destroy() waits even before the goroutine runs
 	atomic.AddInt32(&cacher.readers, 1)
@@ -426,47 +447,37 @@ func (rc *ReaderCache) readFromCacher(ctx context.Context, stream *chunkStream, 
 		rc.rootOrSelf().remove(cacher)
 		return rc.readChunkAt(ctx, stream, buffer, cacher.chunkFileId, cacher.cipherKey, cacher.isGzipped, offset, chunkSize, cacher.shouldCache)
 	}
-	rc.releaseIfFinished(stream, cacher, offset, n, err, chunkSize)
+	rc.releaseIfFinished(stream, offset, n, err, chunkSize)
 	return
 }
 
 // pin makes cacher the stream's current chunk and returns the chunk it was
 // pinned to before, which the caller unpins.
 func (stream *chunkStream) pin(cacher *SingleChunkCacher) (previous *SingleChunkCacher) {
-	if stream == nil {
+	if stream == nil || stream.cacher == cacher {
 		return nil
 	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if stream.cacher == cacher {
-		return nil
+	if atomic.AddInt32(&cacher.pins, 1) == 1 {
+		cacher.budget.pinsChanged(cacher)
 	}
-	atomic.AddInt32(&cacher.pins, 1)
 	previous = stream.cacher
 	stream.cacher = cacher
 	return previous
 }
 
-// isPinnedTo reports whether the stream is currently positioned in fileId.
-func (stream *chunkStream) isPinnedTo(fileId string) bool {
-	if stream == nil {
-		return false
+// leave detaches the stream from its chunk if that isn't fileId and returns
+// the chunk for the caller to unpin.
+func (stream *chunkStream) leave(fileId string) (previous *SingleChunkCacher) {
+	if stream == nil || stream.cacher == nil || stream.cacher.chunkFileId == fileId {
+		return nil
 	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	return stream.cacher != nil && stream.cacher.chunkFileId == fileId
+	return stream.detach()
 }
 
 // detach unpins the stream from its chunk and returns that chunk for the
-// caller to unpin. A non-nil expected cacher makes the detach conditional on
-// the stream still being positioned in it.
-func (stream *chunkStream) detach(expected *SingleChunkCacher) (previous *SingleChunkCacher) {
+// caller to unpin.
+func (stream *chunkStream) detach() (previous *SingleChunkCacher) {
 	if stream == nil {
-		return nil
-	}
-	stream.mu.Lock()
-	defer stream.mu.Unlock()
-	if expected != nil && stream.cacher != expected {
 		return nil
 	}
 	previous = stream.cacher
@@ -476,16 +487,33 @@ func (stream *chunkStream) detach(expected *SingleChunkCacher) (previous *Single
 
 // releaseIfFinished unpins the stream's chunk once the stream has read it to
 // the end, since the stream will not come back to it.
-func (rc *ReaderCache) releaseIfFinished(stream *chunkStream, cacher *SingleChunkCacher, offset int64, n int, err error, chunkSize int) {
+func (rc *ReaderCache) releaseIfFinished(stream *chunkStream, offset int64, n int, err error, chunkSize int) {
 	if stream == nil || err != nil || offset+int64(n) < int64(chunkSize) {
 		return
 	}
-	rc.unpin(stream.detach(cacher))
+	rc.unpin(stream.detach())
+}
+
+// hold registers a read on the download a stream is positioned in, as
+// readChunkAt does, if it is still in the map, so it outlives the stream
+// leaving it. The caller must read it once with its readChunkAt, which
+// releases the read.
+func (rc *ReaderCache) hold(downloader *SingleChunkCacher) bool {
+	root := rc.rootOrSelf()
+	root.RLock()
+	defer root.RUnlock()
+	if root.downloaders[downloader.chunkFileId] != downloader || downloader.hasCompletedError() {
+		return false
+	}
+	downloader.wg.Add(1)
+	atomic.AddInt32(&downloader.readers, 1)
+	atomic.StoreInt32(&downloader.readOnce, 1)
+	return true
 }
 
 // releaseStream unpins whatever chunk the stream is positioned in.
 func (rc *ReaderCache) releaseStream(stream *chunkStream) {
-	rc.unpin(stream.detach(nil))
+	rc.unpin(stream.detach())
 }
 
 // unpin drops one stream's pin. Once no stream is positioned in the chunk it
@@ -497,7 +525,7 @@ func (rc *ReaderCache) unpin(downloader *SingleChunkCacher) {
 	}
 	if atomic.AddInt32(&downloader.pins, -1) == 0 {
 		atomic.StoreInt32(&downloader.left, 1)
-		downloader.budget.notifyChanged()
+		downloader.budget.pinsChanged(downloader)
 	}
 	rc.removeConsumed(downloader)
 }
@@ -526,23 +554,25 @@ func (rc *ReaderCache) remove(downloader *SingleChunkCacher) {
 	}
 }
 
-// removeUnpinned drops a cacher only while no stream is positioned in it.
-// Budget eviction picks its victim under the budget lock, so the pin check
-// and the map removal must happen together under the ReaderCache lock.
-func (rc *ReaderCache) removeUnpinned(downloader *SingleChunkCacher) (removed bool) {
+// evictForBudget destroys a finished chunk the budget picked to make room.
+// Unless force is set it keeps a chunk a stream is positioned in or a reader
+// is reading from: the budget picks its victim under the budget lock, so the
+// pin/reader check and the map removal must happen together under the
+// ReaderCache lock.
+func (rc *ReaderCache) evictForBudget(downloader *SingleChunkCacher, force bool) (evicted bool) {
 	root := rc.rootOrSelf()
 	root.Lock()
-	removed = root.downloaders[downloader.chunkFileId] == downloader &&
-		atomic.LoadInt32(&downloader.pins) == 0 &&
-		atomic.LoadInt32(&downloader.readers) == 0
-	if removed {
+	inMap := root.downloaders[downloader.chunkFileId] == downloader
+	if inMap && !force && (atomic.LoadInt32(&downloader.pins) != 0 || atomic.LoadInt32(&downloader.readers) != 0) {
+		root.Unlock()
+		return false
+	}
+	if inMap {
 		delete(root.downloaders, downloader.chunkFileId)
 	}
 	root.Unlock()
-	if removed {
-		downloader.destroy()
-	}
-	return
+	downloader.destroy()
+	return true
 }
 
 // consumable reports whether the cacher could be dropped: its buffer was
@@ -583,19 +613,34 @@ func (rc *ReaderCache) removeConsumed(downloader *SingleChunkCacher) {
 	removed := root.removeConsumedLocked(downloader)
 	root.Unlock()
 	if removed {
-		downloader.destroy()
+		downloader.destroyWhenDone()
 	}
 }
 
+// destroyWhenDone destroys a cacher dropped as consumed: at once when its
+// download has ended, otherwise once the download, cancelled when the cacher
+// was dropped, gives up.
+func (s *SingleChunkCacher) destroyWhenDone() {
+	select {
+	case <-s.done:
+		s.destroy()
+	default:
+		go s.destroy()
+	}
+}
+
+// removeConsumedLocked also cancels a running download, as no reader can attach to it any more,
+// including one destroy already dropped from the map.
 func (rc *ReaderCache) removeConsumedLocked(downloader *SingleChunkCacher) (removed bool) {
-	if downloader.shouldKeepUntilEvicted() {
+	if downloader.shouldKeepUntilEvicted() || !downloader.consumable() {
 		return false
 	}
-	if rc.downloaders[downloader.chunkFileId] == downloader && downloader.consumable() {
-		delete(rc.downloaders, downloader.chunkFileId)
-		return true
+	downloader.cancel()
+	if rc.downloaders[downloader.chunkFileId] != downloader {
+		return false
 	}
-	return false
+	delete(rc.downloaders, downloader.chunkFileId)
+	return true
 }
 
 func (rc *ReaderCache) destroy() {
@@ -608,6 +653,12 @@ func (rc *ReaderCache) destroy() {
 		downloaders := root.downloaders
 		root.downloaders = make(map[string]*SingleChunkCacher)
 		root.Unlock()
+		for _, downloader := range downloaders {
+			atomic.StoreInt32(&downloader.left, 1)
+			if downloader.consumable() {
+				downloader.cancel()
+			}
+		}
 		for _, downloader := range downloaders {
 			downloader.destroy()
 		}
@@ -626,6 +677,7 @@ func (rc *ReaderCache) destroy() {
 		}
 		if atomic.LoadInt32(&downloader.readers) == 0 && atomic.LoadInt32(&downloader.pins) == 0 {
 			delete(root.downloaders, fid)
+			downloader.cancel()
 			toDestroy = append(toDestroy, downloader)
 		} else {
 			if rc.budget != nil && rc.budget != root.budget {
@@ -662,6 +714,7 @@ func (rc *ReaderCache) ReleaseScope() {
 		}
 		if !root.keepUntilEvicted && downloader.consumable() {
 			delete(root.downloaders, fid)
+			downloader.cancel()
 			toDestroy = append(toDestroy, downloader)
 			continue
 		}
@@ -677,14 +730,15 @@ func (rc *ReaderCache) ReleaseScope() {
 	}
 }
 
-func newSingleChunkCacher(parent *ReaderCache, scope *ReaderCache, fileId string, cipherKey []byte, isGzipped bool, chunkSize int, shouldCache bool) *SingleChunkCacher {
-	if scope == nil {
-		scope = parent
-	}
+func newSingleChunkCacher(rc *ReaderCache, fileId string, cipherKey []byte, isGzipped bool, chunkSize int, shouldCache bool) *SingleChunkCacher {
+	root := rc.rootOrSelf()
+	ctx, cancel := context.WithCancel(context.Background())
 	return &SingleChunkCacher{
-		parent:         parent,
-		scope:          scope,
-		budget:         scope.budget,
+		ctx:            ctx,
+		cancel:         cancel,
+		parent:         root,
+		scope:          rc,
+		budget:         rc.budget,
 		chunkFileId:    fileId,
 		cipherKey:      cipherKey,
 		isGzipped:      isGzipped,
@@ -698,16 +752,19 @@ func newSingleChunkCacher(parent *ReaderCache, scope *ReaderCache, fileId string
 // startCaching downloads a chunk shared by concurrent readers.
 // The caller must s.wg.Add(1) before publishing the cacher in the
 // downloaders map, so a removal can never observe the fetch as absent.
-func (s *SingleChunkCacher) startCaching(parent trace.SpanContext) {
+func (s *SingleChunkCacher) startCaching(parents ...trace.SpanContext) {
 	defer func() {
-		hasErr := s.hasCompletedError()
-		if !hasErr {
+		s.cancel()
+		failed := s.hasCompletedError()
+		if !failed {
+			// before done, so a reader that saw it finish finds it evictable
 			s.budget.complete(s)
 		}
 		close(s.done)
 		s.wg.Done()
-		if hasErr {
+		if failed {
 			s.parent.remove(s)
+			s.budget.release(s)
 		}
 	}()
 
@@ -719,8 +776,11 @@ func (s *SingleChunkCacher) startCaching(parent trace.SpanContext) {
 
 	// Concurrent readers share the fetch. Attribute it to the initiating reader
 	// while allowing it to finish after that reader disconnects.
-	ctx := trace.ContextWithSpanContext(context.Background(), parent)
-	urlStrings, err := s.parent.lookupFileIdFn(ctx, s.chunkFileId)
+	fetchCtx := s.ctx
+	if len(parents) > 0 && parents[0].IsValid() {
+		fetchCtx = trace.ContextWithSpanContext(fetchCtx, parents[0])
+	}
+	urlStrings, err := s.lookupFileId(fetchCtx, s.chunkFileId)
 	if err != nil {
 		s.setError(fmt.Errorf("operation LookupFileId %s failed, err: %v", s.chunkFileId, err))
 		return
@@ -730,13 +790,21 @@ func (s *SingleChunkCacher) startCaching(parent trace.SpanContext) {
 		return
 	}
 
-	data, fetchErr := s.fetchChunkData(ctx, urlStrings)
+	// not a request's context: other readers may wait on this download via s.done
+	// and it is cancelled only when removeConsumedLocked drops the cacher
+	data, fetchErr := s.fetchChunkData(fetchCtx, urlStrings)
 	if fetchErr != nil {
-		data, fetchErr = s.retryFetchAfterCacheInvalidation(ctx, urlStrings, fetchErr)
+		data, fetchErr = s.retryFetchAfterCacheInvalidation(fetchCtx, urlStrings, fetchErr)
+	}
+	// a cancelled fetch can return a partly filled buffer without an error
+	if fetchErr == nil && s.ctx.Err() != nil {
+		mem.Free(data)
+		data, fetchErr = nil, s.ctx.Err()
 	}
 
 	// Now acquire lock to update state
 	s.Lock()
+	atomic.StoreInt64(&s.completed, s.parent.completions.Add(1))
 	if fetchErr != nil {
 		s.err = fetchErr
 	} else {
@@ -745,7 +813,6 @@ func (s *SingleChunkCacher) startCaching(parent trace.SpanContext) {
 			s.parent.chunkCache.SetChunk(s.chunkFileId, s.data)
 		}
 	}
-	atomic.StoreInt64(&s.completedTimeNew, time.Now().UnixNano())
 	s.Unlock()
 }
 
@@ -753,11 +820,11 @@ func (s *SingleChunkCacher) setError(err error) {
 	s.Lock()
 	defer s.Unlock()
 	s.err = err
-	atomic.StoreInt64(&s.completedTimeNew, time.Now().UnixNano())
+	atomic.StoreInt64(&s.completed, s.parent.completions.Add(1))
 }
 
 func (s *SingleChunkCacher) hasCompletedError() bool {
-	if atomic.LoadInt64(&s.completedTimeNew) == 0 {
+	if atomic.LoadInt64(&s.completed) == 0 {
 		return false
 	}
 	s.Lock()
@@ -770,13 +837,14 @@ func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []str
 	// This allows multiple downloads to proceed in parallel.
 	data := mem.Allocate(s.chunkSize)
 	if s.budget != nil {
+		// the buffers of hedged requests count against the budget too
 		ctx = util_http.WithScratchBudget(ctx, s.budget)
 	}
 	fetchFn := s.parent.fetchChunkDataFn
 	if s.scope != nil && s.scope.fetchChunkDataFn != nil {
 		fetchFn = s.scope.fetchChunkDataFn
 	}
-	_, fetchErr := fetchFn(ctx, data, urlStrings, s.cipherKey, s.isGzipped, true, 0, s.chunkFileId, refreshUrls(ctx, s.parent.cacheInvalidator, s.parent.lookupFileIdFn, s.chunkFileId))
+	_, fetchErr := fetchFn(ctx, data, urlStrings, s.cipherKey, s.isGzipped, true, 0, s.chunkFileId, refreshUrls(ctx, s.parent.cacheInvalidator, s.lookupFileId, s.chunkFileId))
 	if fetchErr != nil {
 		mem.Free(data)
 		return nil, fetchErr
@@ -786,7 +854,7 @@ func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []str
 
 func (s *SingleChunkCacher) retryFetchAfterCacheInvalidation(ctx context.Context, oldUrlStrings []string, originalErr error) ([]byte, error) {
 	var data []byte
-	err := retryFetchWithFreshLocations(ctx, s.parent.cacheInvalidator, s.parent.lookupFileIdFn, s.chunkFileId, oldUrlStrings, originalErr, func(newUrls []string) error {
+	err := retryFetchWithFreshLocations(ctx, s.parent.cacheInvalidator, s.lookupFileId, s.chunkFileId, oldUrlStrings, originalErr, func(newUrls []string) error {
 		var fetchErr error
 		data, fetchErr = s.fetchChunkData(ctx, newUrls)
 		return fetchErr
@@ -795,6 +863,14 @@ func (s *SingleChunkCacher) retryFetchAfterCacheInvalidation(ctx context.Context
 		return nil, err
 	}
 	return data, nil
+}
+
+// lookupFileId ignores the download's cancellation while preserving any trace
+// span context: FilerClient coalesces concurrent lookups of a volume, so a
+// cancelled download must not fail other readers' lookups.
+func (s *SingleChunkCacher) lookupFileId(ctx context.Context, fileId string) ([]string, error) {
+	lookupCtx := trace.ContextWithSpanContext(context.Background(), trace.SpanContextFromContext(ctx))
+	return s.parent.lookupFileIdFn(lookupCtx, fileId)
 }
 
 func (s *SingleChunkCacher) destroy() {
@@ -811,8 +887,8 @@ func (s *SingleChunkCacher) destroy() {
 
 // readChunkAt reads data from the cached chunk.
 // It waits for the download to complete if it's still in progress.
-// The ctx parameter allows the reader to cancel its wait (but the download continues
-// for other readers - see comment in startCaching about shared resource semantics).
+// The ctx parameter allows the reader to cancel its wait; the download continues
+// for the other readers and streams that still wait on it.
 // The caller must s.wg.Add(1) under the ReaderCache lock before calling; this only releases it.
 func (s *SingleChunkCacher) readChunkAt(ctx context.Context, buf []byte, offset int64) (n int, err error) {
 	defer func() {

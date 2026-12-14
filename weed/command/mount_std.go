@@ -3,13 +3,16 @@
 package command
 
 import (
+	"context"
 	"fmt"
 	"net"
 	"os"
 	"os/user"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 
 	"github.com/seaweedfs/go-fuse/v2/fuse"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/mount"
 	"github.com/seaweedfs/seaweedfs/weed/mount/meta_cache"
 	"github.com/seaweedfs/seaweedfs/weed/mount/unmount"
 
@@ -64,6 +68,11 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println(err)
 		return false
 	}
+	cacheMinFree, parseErr := parseCacheMinFreeSpace(option)
+	if parseErr != nil {
+		fmt.Println(parseErr)
+		return false
+	}
 
 	// basic checks
 	chunkSizeLimitMB := *mountOptions.chunkSizeLimitMB
@@ -86,6 +95,14 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		fmt.Println(err.Error())
 		return false
 	}
+	if err := checkIdmap(runtime.GOOS, *option.idmap, *option.defaultPermissions); err != nil {
+		fmt.Println(err)
+		return false
+	}
+	if err := checkFilerTokenFile(option); err != nil {
+		fmt.Println(err)
+		return false
+	}
 
 	filerAddresses, grpcDialOption, cipher, bucketRootPath, ok := connectToFiler(option)
 	if !ok {
@@ -93,6 +110,33 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	}
 
 	filerMountRootPath := *option.filerMountRootPath
+	var sseReader *mount.SSES3Reader
+	if *option.sseS3Read {
+		bucketPath, ok := bucketPathForMountRoot(filerMountRootPath, bucketRootPath)
+		if !ok || !*option.readOnly || *option.allowOthers {
+			glog.Errorf("-sseS3Read requires a bucket-root mount, -readOnly and -allowOthers=false")
+			return false
+		}
+		if resolveMountRoot(filerMountRootPath) != bucketPath {
+			glog.Errorf("-sseS3Read requires -filer.path=%s", bucketPath)
+			return false
+		}
+		for _, opt := range option.extraOptions {
+			for _, token := range strings.Split(opt, ",") {
+				switch token {
+				case "allow_other", "allow_root", "rw":
+					glog.Errorf("-sseS3Read is incompatible with mount option %q", token)
+					return false
+				}
+			}
+		}
+		var err error
+		sseReader, err = mount.NewSSES3Reader(context.Background(), bucketPath, filerAddresses, grpcDialOption, mountFilerTokenSource(option))
+		if err != nil {
+			glog.Errorf("configure SSE-S3 reads: %v", err)
+			return false
+		}
+	}
 
 	// clean up mount point
 	dir := util.ResolvePath(*option.dir)
@@ -101,11 +145,6 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		return false
 	}
 
-	if err := unmount.Unmount(dir); err != nil {
-		glog.V(1).Infof("pre-mount cleanup unmount %s: %v", dir, err)
-	}
-
-	// start on local unix socket
 	if *option.localSocket == "" {
 		mountDirHash := util.HashToInt32([]byte(dir))
 		if mountDirHash < 0 {
@@ -113,17 +152,85 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		}
 		*option.localSocket = fmt.Sprintf("/tmp/seaweedfs-mount-%d.sock", mountDirHash)
 	}
-	if err := os.Remove(*option.localSocket); err != nil && !os.IsNotExist(err) {
-		glog.Fatalf("Failed to remove %s, error: %s", *option.localSocket, err.Error())
+
+	// A mount on a directory that is mounted already, whose weed mount answers
+	// on the handover socket, takes that mount over instead of replacing it:
+	// open files, locks and working directories inside it carry on. When no
+	// process answers (none, a crashed one, an older weed), the mount proceeds
+	// as it always did.
+	skipAutofs := option.hasAutofs != nil && *option.hasAutofs
+	handoverSocket := ""
+	if handoverSupported(option) {
+		handoverSocket = handoverSocketPath(*option.localSocket)
 	}
-	montSocketListener, err := net.Listen("unix", *option.localSocket)
-	if err != nil {
-		glog.Fatalf("Failed to listen on %s: %v", *option.localSocket, err)
+	// The mount table and the hello name the directory by its absolute path;
+	// the local socket keeps the name it always had.
+	handoverDir := dir
+	if abs, err := filepath.Abs(dir); err == nil {
+		handoverDir = abs
+	}
+	takeover := handoverSocket != "" && liveMount(handoverDir, skipAutofs) && mount.HandoverAnswers(handoverSocket)
+	if takeover {
+		glog.V(0).Infof("%s is mounted and its weed mount answers on %s: taking the mount over", dir, handoverSocket)
+	}
+
+	// A takeover works on the live mount: it never unmounts, whatever happens.
+	if !takeover {
+		if err := unmount.Unmount(dir); err != nil {
+			glog.V(1).Infof("pre-mount cleanup unmount %s: %v", dir, err)
+		}
+	}
+
+	// Once this process has told its successor to go, what it leaves behind is
+	// the successor's: the sockets it re-binds, and the mount itself.
+	var handoverSvc atomic.Pointer[mount.HandoverService]
+	handedOver := func() bool {
+		svc := handoverSvc.Load()
+		return svc != nil && svc.Committed()
+	}
+	unlessHandedOver := func(f func()) func() {
+		return func() {
+			if !handedOver() {
+				f()
+			}
+		}
+	}
+
+	// start on local unix socket. In a takeover the running process still owns
+	// it and the handover socket: they are bound after it said go.
+	var montSocketListener net.Listener
+	var removeLocalSocket func()
+	if !takeover {
+		listener, cleanup, err := listenMountSocket(*option.localSocket, handoverSocket != "")
+		if err != nil {
+			glog.Fatalf("local socket: %v", err)
+		}
+		montSocketListener = listener
+		removeLocalSocket = cleanup
+	}
+	removeMountSocket := unlessHandedOver(func() {
+		if removeLocalSocket != nil {
+			removeLocalSocket()
+		}
+	})
+	defer removeMountSocket()
+	grace.OnInterrupt(removeMountSocket)
+	var handoverListener *net.UnixListener
+	if handoverSocket != "" && !takeover {
+		if listener, err := mount.ListenHandover(handoverSocket, false); err != nil {
+			glog.Warningf("handover socket: %v; a new weed mount on %s will replace this mount instead of taking it over", err, dir)
+		} else {
+			handoverListener = listener
+			removeHandoverSocket := unlessHandedOver(mountSocketCleanup(handoverSocket))
+			defer removeHandoverSocket()
+			grace.OnInterrupt(removeHandoverSocket)
+		}
 	}
 
 	// detect mount folder mode
 	if *option.dirAutoCreate {
 		if err := os.MkdirAll(dir, os.FileMode(0777)&^umask); err != nil {
+			removeMountSocket()
 			glog.Fatalf("failed to create directory %s:%v", dir, err)
 		}
 	}
@@ -162,8 +269,8 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	}
 
 	// Ensure target mount point availability
-	skipAutofs := option.hasAutofs != nil && *option.hasAutofs
-	if isValid := checkMountPointAvailable(dir, skipAutofs); !isValid {
+	if isValid := takeover || checkMountPointAvailable(dir, skipAutofs); !isValid {
+		removeMountSocket()
 		glog.Fatalf("Target mount point is not available: %s, please check!", dir)
 		return true
 	}
@@ -207,8 +314,12 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		ExplicitDataCacheControl: false,
 		DirectMount:              true,
 		DirectMountFlags:         0,
+		IDMappedMount:            *option.idmap,
 		//SyncRead:                 false, // set to false to enable the FUSE_CAP_ASYNC_READ capability
 		EnableAcl: true,
+		// A mount that may be handed over reads its device in a way the
+		// server can be stopped in.
+		Stoppable: handoverSocket != "",
 	}
 	if *option.defaultPermissions {
 		fuseMountOptions.Options = append(fuseMountOptions.Options, "default_permissions")
@@ -254,6 +365,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	if option.asyncDio != nil {
 		fuseMountOptions.EnableAsyncDio = *option.asyncDio
 	}
+	if option.nfsExport != nil {
+		fuseMountOptions.EnableExportSupport = *option.nfsExport
+	}
 	if option.cacheSymlink != nil && *option.cacheSymlink {
 		fuseMountOptions.EnableSymlinkCaching = true
 	}
@@ -262,6 +376,7 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	cacheDirForRead, cacheDirForWrite := resolveCacheDirs(option)
 
 	seaweedFileSystem := buildSeaweedFileSystem(option, fileSystemParams{
+		sseS3Reader:      sseReader,
 		dir:              dir,
 		mountRoot:        mountRoot,
 		filerAddresses:   filerAddresses,
@@ -277,23 +392,54 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		readerCacheMode:  readerCacheMode,
 		cacheDirForRead:  cacheDirForRead,
 		cacheDirForWrite: cacheDirForWrite,
+		cacheMinFree:     cacheMinFree,
+		takeover:         takeover,
+		kernelMountFlags: kernelMountFlags(fuseMountOptions.Options),
 	})
 
-	if !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
+	// A takeover finds the mount root there: the running mount serves it, and
+	// refuses a successor of another root before anything is created.
+	if !takeover && !createMountRoot(seaweedFileSystem, mountRoot, bucketRootPath, filerAddresses) {
 		return false
 	}
 
-	server, err := fuse.NewServer(seaweedFileSystem, dir, fuseMountOptions)
-	if err != nil {
-		// A failed mount is an environment problem (no /dev/fuse, fusermount not
-		// setuid, stale mount point); the goroutine dump Fatalf adds buries it.
-		glog.Exitf("Mount fail: %v", err)
+	var server *fuse.Server
+	if takeover {
+		server = takeOverMount(seaweedFileSystem, dir, handoverDir, handoverSocket, fuseMountOptions)
+		// This process serves the mount now, and the old one is gone. A
+		// socket that cannot be bound costs what is reached through it
+		// (quota updates, the next handover); exiting would cost the mount.
+		if listener, cleanup, err := listenMountSocket(*option.localSocket, true); err != nil {
+			glog.Errorf("take over %s: local socket, mount.configure will not reach this mount: %v", dir, err)
+		} else {
+			montSocketListener = listener
+			removeLocalSocket = cleanup
+		}
+		if ln, err := mount.ListenHandover(handoverSocket, true); err != nil {
+			glog.Errorf("take over %s: handover socket, this mount cannot be handed over again: %v", dir, err)
+		} else {
+			handoverListener = ln
+			removeHandoverSocket := unlessHandedOver(mountSocketCleanup(handoverSocket))
+			defer removeHandoverSocket()
+			grace.OnInterrupt(removeHandoverSocket)
+		}
+	} else {
+		server, err = fuse.NewServer(seaweedFileSystem, dir, fuseMountOptions)
+		if err != nil {
+			// A failed mount is an environment problem (no /dev/fuse, fusermount not
+			// setuid, stale mount point); the goroutine dump Fatalf adds buries it.
+			removeMountSocket()
+			glog.Exitf("Mount fail: %v", err)
+		}
 	}
-	grace.OnInterrupt(func() {
+	if *option.idmap && server.KernelSettings().Flags64()&fuse.CAP_ALLOW_IDMAP == 0 {
+		glog.Warningf("-idmap: this kernel does not support ID-mapped FUSE mounts (Linux 6.12 or later), so ID-mapped bind mounts of %s will fail", dir)
+	}
+	grace.OnInterrupt(unlessHandedOver(func() {
 		if err := unmount.Unmount(dir); err != nil {
 			glog.Errorf("failed to unmount %s: %v", dir, err)
 		}
-	})
+	}))
 
 	if mountOptions.fuseCommandPid != 0 {
 		// send a signal to the parent process to notify that the mount is ready
@@ -304,7 +450,9 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 		}
 	}
 
-	serveMountGrpc(seaweedFileSystem, montSocketListener)
+	if montSocketListener != nil {
+		serveMountGrpc(seaweedFileSystem, montSocketListener)
+	}
 
 	err = seaweedFileSystem.StartBackgroundTasks()
 	if err != nil {
@@ -315,6 +463,15 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	glog.V(0).Infof("mounted %s%s to %v", *option.filer, mountRoot, dir)
 	glog.V(0).Infof("This is SeaweedFS version %s %s %s", version.Version(), runtime.GOOS, runtime.GOARCH)
 
+	if handoverListener != nil {
+		service := seaweedFileSystem.NewHandoverService(server, handoverListener, mount.HandoverOptions{
+			MountDir: handoverDir,
+		})
+		handoverSvc.Store(service)
+		go service.Serve()
+		glog.V(0).Infof("handover: listening on %s", handoverSocket)
+	}
+
 	server.Serve()
 
 	// Wait for any pending background flushes (writebackCache async mode)
@@ -324,4 +481,20 @@ func RunMount(option *MountOptions, umask os.FileMode) bool {
 	seaweedFileSystem.ClearCacheDir()
 
 	return true
+}
+
+// checkIdmap refuses -idmap on an OS other than Linux and with
+// -defaultPermissions=false. The kernel accepts FUSE_ALLOW_IDMAP only with
+// default_permissions, and go-fuse then adds that option on its own, so the
+// kernel would ignore -defaultPermissions=false.
+func checkIdmap(goos string, idmap, defaultPermissions bool) error {
+	switch {
+	case !idmap:
+		return nil
+	case goos != "linux":
+		return fmt.Errorf("-idmap is only supported on Linux")
+	case !defaultPermissions:
+		return fmt.Errorf("-idmap requires -defaultPermissions")
+	}
+	return nil
 }

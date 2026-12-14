@@ -2,7 +2,6 @@ package command
 
 import (
 	"context"
-	"crypto/sha1"
 	"crypto/tls"
 	"fmt"
 	"io/fs"
@@ -87,19 +86,16 @@ type MasterOptions struct {
 	// standalone weed master.
 	shutdownCtx context.Context
 	// releaseAllocOnFirstReport lifts the post-mint allocation hold as soon as
-	// one full volume-server inventory has been applied. weed mini sets it in
-	// single-master mode, with singleReporterAddr pinning the embedded volume
-	// server as the only admitted reporter: any other volume server is refused,
-	// so the warmup window after a fresh topology id is dead time.
-	// Standalone weed master can face late-arriving veterans and must keep
-	// the window; a single-master weed server releases on its embedded
-	// volume server's clean report through expectedReporterAddr instead.
+	// one full volume-server inventory has been applied, with
+	// singleReporterAddr pinning the only admitted reporter: any other volume
+	// server is refused, so the warmup window after a fresh topology id is
+	// dead time.
 	releaseAllocOnFirstReport bool
 	singleReporterAddr        string
 	// expectedReporterAddr names the reporter whose first clean inventory
 	// collapses the post-mint allocation hold to a confirm pulse without
-	// refusing others: a single-master weed server points it at its
-	// embedded volume server.
+	// refusing others: a single-master weed server or weed mini points it at
+	// its embedded volume server.
 	expectedReporterAddr string
 }
 
@@ -449,8 +445,9 @@ func copyDirForReadOnly(src string) (string, error) {
 	if err != nil {
 		abs = src
 	}
-	sum := sha1.Sum([]byte(abs))
-	dst := filepath.Join(os.TempDir(), fmt.Sprintf("weed-master-ro-%x", sum[:8]))
+	h := util.NewSha1()
+	h.Write([]byte(abs))
+	dst := filepath.Join(os.TempDir(), fmt.Sprintf("weed-master-ro-%x", h.Sum(nil)[:8]))
 	if fi, err := os.Stat(dst); err == nil && fi.IsDir() &&
 		fi.Mode().Perm() == 0700 && util.DirOwnedBySelf(fi) {
 		if !newestMtime(dst).Before(newestMtime(src)) {

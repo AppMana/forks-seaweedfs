@@ -31,20 +31,19 @@ type createEntryTestServer struct {
 	lastGID       uint32
 	lastMode      uint32
 	lastOExcl     bool
+	lastEntry     *filer_pb.Entry
+	cachedRemote  *filer_pb.Entry
 	entries       map[string]struct{}
 	createStarted chan struct{}
 	allowCreate   chan struct{}
 	startOnce     sync.Once
-	// rootEntry, when set, is served for lookups of rootDirectory/rootName:
-	// the filer's stored entry for the mount root (a bucket).
 	rootDirectory string
 	rootName      string
 	rootEntry     *filer_pb.Entry
 	updates       []*filer_pb.UpdateEntryRequest
-	// lookupsUnimplemented makes LookupDirectoryEntry answer Unimplemented,
-	// as the embedded server does, so a test can drive a mount's fallback
-	// for a filer it cannot read from.
 	lookupsUnimplemented bool
+	updateEntry func(*filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error)
+	lookupEntry func(*filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error)
 }
 
 type createEntrySnapshot struct {
@@ -63,6 +62,7 @@ func (s *createEntryTestServer) CreateEntry(ctx context.Context, req *filer_pb.C
 	s.lastOExcl = req.GetOExcl()
 	if req.GetEntry() != nil {
 		s.lastName = req.GetEntry().GetName()
+		s.lastEntry = proto.Clone(req.GetEntry()).(*filer_pb.Entry)
 		if req.GetEntry().GetAttributes() != nil {
 			s.lastUID = req.GetEntry().GetAttributes().GetUid()
 			s.lastGID = req.GetEntry().GetAttributes().GetGid()
@@ -97,6 +97,9 @@ func (s *createEntryTestServer) CreateEntry(ctx context.Context, req *filer_pb.C
 }
 
 func (s *createEntryTestServer) UpdateEntry(ctx context.Context, req *filer_pb.UpdateEntryRequest) (*filer_pb.UpdateEntryResponse, error) {
+	if s.updateEntry != nil {
+		return s.updateEntry(req)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.updates = append(s.updates, proto.Clone(req).(*filer_pb.UpdateEntryRequest))
@@ -120,6 +123,9 @@ func (s *createEntryTestServer) rootUpdates() []*filer_pb.UpdateEntryRequest {
 }
 
 func (s *createEntryTestServer) LookupDirectoryEntry(ctx context.Context, req *filer_pb.LookupDirectoryEntryRequest) (*filer_pb.LookupDirectoryEntryResponse, error) {
+	if s.lookupEntry != nil {
+		return s.lookupEntry(req)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -575,7 +581,7 @@ func TestTruncateEntryClearsDirtyPagesForOpenHandle(t *testing.T) {
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, entry, 0, 0)
 	fh.RememberPath(fullPath)
 
-	if err := fh.dirtyPages.AddPage(0, []byte("hello"), true, time.Now().UnixNano()); err != nil {
+	if _, err := fh.dirtyPages.AddPage(0, []byte("hello"), true, time.Now().UnixNano()); err != nil {
 		t.Fatalf("AddPage: %v", err)
 	}
 	oldDirtyPages := fh.dirtyPages
@@ -591,7 +597,7 @@ func TestTruncateEntryClearsDirtyPagesForOpenHandle(t *testing.T) {
 		},
 	}
 
-	if status := wfs.truncateEntry(fullPath, truncatedEntry); status != fuse.OK {
+	if status := wfs.truncateEntry(context.Background(), fullPath, truncatedEntry); status != fuse.OK {
 		t.Fatalf("truncateEntry status = %v, want OK", status)
 	}
 	if fh.dirtyPages == oldDirtyPages {
@@ -601,8 +607,8 @@ func TestTruncateEntryClearsDirtyPagesForOpenHandle(t *testing.T) {
 		t.Fatalf("file handle size = %d, want 0", got)
 	}
 	buf := make([]byte, 5)
-	if maxStop := fh.dirtyPages.ReadDirtyDataAt(buf, 0, time.Now().UnixNano()); maxStop != 0 {
-		t.Fatalf("dirty pages maxStop = %d, want 0 after truncate", maxStop)
+	if maxStop, err := fh.dirtyPages.ReadDirtyDataAt(buf, 0, time.Now().UnixNano()); err != nil || maxStop != 0 {
+		t.Fatalf("dirty pages maxStop = %d, err %v, want 0 after truncate", maxStop, err)
 	}
 }
 

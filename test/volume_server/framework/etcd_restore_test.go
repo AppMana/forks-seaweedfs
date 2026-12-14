@@ -93,7 +93,7 @@ func TestExternalEtcdSnapshotRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		var once sync.Once
-		s.stop = func() { once.Do(func() { stopProcess(cmd) }) }
+		s.stop = func() { once.Do(func() { stopProcess(t, s.name, cmd) }) }
 		t.Cleanup(s.stop)
 		if err := c.waitForHTTP(s.client + "/health"); err != nil {
 			t.Fatal(err)

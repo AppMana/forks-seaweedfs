@@ -511,7 +511,7 @@ func (f *Filer) SharedChunksHeld(ctx context.Context, gone, current *Entry) bool
 	}
 	keep, keepOk := entrySharedChunksRef(current)
 	var refs []*Entry
-	if err := listAll(ctx, f.Store, SharedChunksRef{Group: group}.GroupDir(), func(e *Entry) error {
+	if err := listSharedChunkEntries(ctx, f.Store, SharedChunksRef{Group: group}.GroupDir(), func(e *Entry) error {
 		if !e.IsDirectory() {
 			refs = append(refs, e)
 		}
@@ -579,7 +579,7 @@ type SharedChunksRefState struct {
 // its last member; chunks no entry references at all are volume.fsck's.
 func (f *Filer) ScanSharedChunksRefs(ctx context.Context, fn func(SharedChunksRefState) error) error {
 	var groups []string
-	if err := listAll(ctx, f.Store, util.FullPath(SharedChunksRefDir), func(e *Entry) error {
+	if err := listSharedChunkEntries(ctx, f.Store, util.FullPath(SharedChunksRefDir), func(e *Entry) error {
 		if e.IsDirectory() {
 			groups = append(groups, e.Name())
 		}
@@ -590,7 +590,7 @@ func (f *Filer) ScanSharedChunksRefs(ctx context.Context, fn func(SharedChunksRe
 	now := time.Now()
 	for _, group := range groups {
 		var refs []*Entry
-		if err := listAll(ctx, f.Store, SharedChunksRef{Group: group}.GroupDir(), func(e *Entry) error {
+		if err := listSharedChunkEntries(ctx, f.Store, SharedChunksRef{Group: group}.GroupDir(), func(e *Entry) error {
 			if !e.IsDirectory() {
 				refs = append(refs, e)
 			}
@@ -622,7 +622,7 @@ func (f *Filer) ScanSharedChunksRefs(ctx context.Context, fn func(SharedChunksRe
 	return nil
 }
 
-func listAll(ctx context.Context, store sharedChunksStore, dir util.FullPath, fn func(*Entry) error) error {
+func listSharedChunkEntries(ctx context.Context, store sharedChunksStore, dir util.FullPath, fn func(*Entry) error) error {
 	start := ""
 	for {
 		var batch []*Entry

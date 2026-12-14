@@ -6,9 +6,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
@@ -602,5 +604,285 @@ func TestChunkReplayCheckpointSurvivesReconnect(t *testing.T) {
 	}
 	if len(sinceNs) != 2 || sinceNs[0] != 100 || sinceNs[1] != 101 {
 		t.Fatalf("expected subscribes at 100 then 101, got %v", sinceNs)
+	}
+}
+
+// A direct read that could not settle a log file's volume lookup must not skip
+// the file. Through a filer, a volume the master no longer knows gets the same
+// unanswered lookup, so retries reading directly would never get past a file
+// that is gone: the filer, which asks the master itself, decodes the range
+// until a subscription gets past what the log file the read failed on can
+// hold: its minute plus a flush interval.
+func TestUnansweredLogLookupHandsTheReplayToTheFiler(t *testing.T) {
+	const fileTsNs = int64(1000)
+	pastTheMinute := fileTsNs + int64(time.Minute) + 1
+	pastTheFile := fileTsNs + int64(logFileSpan) + 1
+	refsResp := &filer_pb.SubscribeMetadataResponse{
+		LogFileRefs: []*filer_pb.LogFileChunkRef{{
+			FilerId:  "f0",
+			FileTsNs: fileTsNs,
+			Chunks:   []*filer_pb.FileChunk{{FileId: "7,01"}},
+		}},
+	}
+	markerResp := &filer_pb.SubscribeMetadataResponse{
+		EventNotification: &filer_pb.EventNotification{},
+		TsNs:              200,
+	}
+	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered)
+	option := &MetadataFollowOption{
+		ClientName: "mount",
+		StartTsNs:  100,
+		PathPrefix: "/",
+		LogFileReaderFn: func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+			return io.NopCloser(iotest.ErrReader(lookupErr)), nil
+		},
+	}
+	var chunksMode []bool
+	client := &recordingFilerClient{
+		onSubscribe: func(req *filer_pb.SubscribeMetadataRequest) {
+			chunksMode = append(chunksMode, req.ClientSupportsMetadataChunks)
+		},
+		stream: &fakeSubscribeStream{responses: []*filer_pb.SubscribeMetadataResponse{refsResp, markerResp}},
+	}
+	follow := makeSubscribeMetadataFunc(option, func(*filer_pb.SubscribeMetadataResponse) error {
+		return nil
+	})
+
+	if err := follow(client); !errors.Is(err, ErrLookupUnanswered) {
+		t.Fatalf("the log file was skipped, err=%v", err)
+	}
+	if option.StartTsNs != 100 {
+		t.Fatalf("StartTsNs = %d, want 100: the log file that was not read must be replayed", option.StartTsNs)
+	}
+	// The filer's stream ends before getting anywhere, inside the log file's
+	// minute, then past the minute but inside the flush interval the file can
+	// still hold: the filer decodes again each time. Once one gets past that,
+	// subscriptions read directly again.
+	for _, events := range [][]*filer_pb.SubscribeMetadataResponse{
+		nil,
+		{makeSubEvent("/d", "f", 300)},
+		{makeSubEvent("/d", "g", pastTheMinute)},
+		{makeSubEvent("/d", "h", pastTheFile)},
+		nil,
+	} {
+		client.stream = &fakeSubscribeStream{responses: events}
+		if err := follow(client); err != nil {
+			t.Fatalf("resubscribe: %v", err)
+		}
+	}
+	if want := []bool{true, false, false, false, false, true}; !slices.Equal(chunksMode, want) {
+		t.Fatalf("metadata chunks asked for per subscription = %v, want %v", chunksMode, want)
+	}
+}
+
+// A consumer that resumes from its own watermark (GetResumeTsNs) hands the
+// replay back to direct reads once that watermark gets past the log file.
+func TestUnansweredLogLookupFollowsTheResumeWatermark(t *testing.T) {
+	refsResp := &filer_pb.SubscribeMetadataResponse{
+		LogFileRefs: []*filer_pb.LogFileChunkRef{{
+			FilerId:  "f0",
+			FileTsNs: 1000,
+			Chunks:   []*filer_pb.FileChunk{{FileId: "7,01"}},
+		}},
+	}
+	markerResp := &filer_pb.SubscribeMetadataResponse{EventNotification: &filer_pb.EventNotification{}, TsNs: 200}
+	lookupErr := fmt.Errorf("volume 7 not found for fileId 7,01: provider lookup failed: %w: all filers down", ErrLookupUnanswered)
+	watermark := int64(100)
+	option := &MetadataFollowOption{
+		ClientName:    "mount",
+		StartTsNs:     100,
+		PathPrefix:    "/",
+		GetResumeTsNs: func() int64 { return watermark },
+		LogFileReaderFn: func(chunks []*filer_pb.FileChunk) (io.ReadCloser, error) {
+			return io.NopCloser(iotest.ErrReader(lookupErr)), nil
+		},
+	}
+	var chunksMode []bool
+	client := &recordingFilerClient{
+		onSubscribe: func(req *filer_pb.SubscribeMetadataRequest) {
+			chunksMode = append(chunksMode, req.ClientSupportsMetadataChunks)
+		},
+		stream: &fakeSubscribeStream{responses: []*filer_pb.SubscribeMetadataResponse{refsResp, markerResp}},
+	}
+	follow := makeSubscribeMetadataFunc(option, func(*filer_pb.SubscribeMetadataResponse) error {
+		return nil
+	})
+	if err := follow(client); !errors.Is(err, ErrLookupUnanswered) {
+		t.Fatalf("the log file was skipped, err=%v", err)
+	}
+	client.stream = &fakeSubscribeStream{}
+	if err := follow(client); err != nil {
+		t.Fatalf("resubscribe: %v", err)
+	}
+	// The filer-decoded replay got the consumer's watermark past the file.
+	watermark = 1000 + int64(logFileSpan) + 1
+	client.stream = &fakeSubscribeStream{}
+	if err := follow(client); err != nil {
+		t.Fatalf("resubscribe: %v", err)
+	}
+	if want := []bool{true, false, true}; !slices.Equal(chunksMode, want) {
+		t.Fatalf("metadata chunks asked for per subscription = %v, want %v", chunksMode, want)
+	}
+}
+
+// A consumer reporting ErrStopFollowing is ending the subscription, not failing
+// one event: the follow must return it instead of routing it through the per
+// event error modes, and must leave the cursor behind the event it did not
+// apply so a later subscriber replays from there.
+func TestStopFollowingEndsStreamAndKeepsCursor(t *testing.T) {
+	const firstTs = int64(100)
+	const secondTs = int64(200)
+
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		StartTsNs:      firstTs,
+		EventErrorType: DontLogError,
+	}
+	stream := &fakeSubscribeStream{
+		responses: []*filer_pb.SubscribeMetadataResponse{
+			{Directory: "/watched", TsNs: secondTs, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "stop"}}},
+			{Directory: "/watched", TsNs: secondTs + 1, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "next"}}},
+		},
+	}
+
+	var seen int
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		seen++
+		if seen == 1 {
+			return fmt.Errorf("%w: metadata cache is shut down", ErrStopFollowing)
+		}
+		t.Error("the stream kept delivering events after the consumer asked to stop")
+		return nil
+	})
+
+	err := fn(&fakeFilerClient{stream: stream})
+	if !errors.Is(err, ErrStopFollowing) {
+		t.Fatalf("expected the follow to end with ErrStopFollowing, got %v", err)
+	}
+	if seen != 1 {
+		t.Fatalf("events processed = %d, want 1", seen)
+	}
+	if option.StartTsNs != firstTs {
+		t.Fatalf("StartTsNs advanced to %d past the stopped event, want it to stay at %d", option.StartTsNs, firstTs)
+	}
+}
+
+// A consumer that stops while RetryForeverOnError retries an event ends the
+// follow too: the retry must not log the stop and try the event again.
+func TestStopFollowingDuringRetryEndsStream(t *testing.T) {
+	const firstTs = int64(100)
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		StartTsNs:      firstTs,
+		EventErrorType: RetryForeverOnError,
+	}
+	stream := &fakeSubscribeStream{
+		responses: []*filer_pb.SubscribeMetadataResponse{
+			{Directory: "/watched", TsNs: 200, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "stop"}}},
+			{Directory: "/watched", TsNs: 201, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "next"}}},
+		},
+	}
+
+	var calls atomic.Int32
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if calls.Add(1) == 1 {
+			return io.ErrUnexpectedEOF
+		}
+		return fmt.Errorf("%w: metadata cache is shut down", ErrStopFollowing)
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- fn(&fakeFilerClient{stream: stream}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, ErrStopFollowing) {
+			t.Fatalf("expected the follow to end with ErrStopFollowing, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("the retry kept going after the consumer asked to stop (%d calls)", calls.Load())
+	}
+	if got := calls.Load(); got != 2 {
+		t.Fatalf("calls = %d, want 2: the failed attempt and the retry that stopped", got)
+	}
+	if option.StartTsNs != firstTs {
+		t.Fatalf("StartTsNs advanced to %d past the stopped event, want it to stay at %d", option.StartTsNs, firstTs)
+	}
+}
+
+// A follow that ends while RetryForeverOnError retries an event never applied
+// it, so the cursor stays behind the event and no later event runs.
+func TestParentContextCancelDuringRetryKeepsCursor(t *testing.T) {
+	const firstTs = int64(100)
+	parent, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		StartTsNs:      firstTs,
+		EventErrorType: RetryForeverOnError,
+		ParentContext:  parent,
+	}
+	stream := &fakeSubscribeStream{
+		responses: []*filer_pb.SubscribeMetadataResponse{{
+			Directory: "/watched", TsNs: 200, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "failed"}},
+			Events: []*filer_pb.SubscribeMetadataResponse{
+				{Directory: "/watched", TsNs: 201, EventNotification: &filer_pb.EventNotification{NewEntry: &filer_pb.Entry{Name: "next"}}},
+			},
+		}},
+	}
+
+	var calls atomic.Int32
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		if calls.Add(1) == 1 {
+			cancel()
+			return io.ErrUnexpectedEOF
+		}
+		return nil
+	})
+
+	done := make(chan error, 1)
+	go func() { done <- fn(&fakeFilerClient{stream: stream}) }()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected the follow to end with context.Canceled, got %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the follow kept running after its parent context was cancelled")
+	}
+	if got := calls.Load(); got != 1 {
+		t.Fatalf("calls = %d, want 1: nothing runs after the follow ended", got)
+	}
+	if option.StartTsNs != firstTs {
+		t.Fatalf("StartTsNs advanced to %d past the event that never applied, want it to stay at %d", option.StartTsNs, firstTs)
+	}
+}
+
+// Cancelling the caller's context must end the stream, so a consumer can
+// quiesce the follow before closing what the events are applied to.
+func TestParentContextCancelEndsStream(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	option := &MetadataFollowOption{
+		ClientName:     "syncFrom_A_To_B",
+		EventErrorType: DontLogError,
+		ParentContext:  ctx,
+	}
+	fn := makeSubscribeMetadataFunc(option, func(resp *filer_pb.SubscribeMetadataResponse) error {
+		return nil
+	})
+
+	done := make(chan error, 1)
+	go func() {
+		done <- fn(&blockingFilerClient{})
+	}()
+
+	cancel()
+
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Fatal("the follow ended cleanly after its parent context was cancelled; it must report the failure")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelling ParentContext did not end the subscription")
 	}
 }

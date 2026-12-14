@@ -342,6 +342,8 @@ func iamAuthErrorCode(errCode s3err.ErrorCode) string {
 		return "RequestTimeTooSkewed"
 	case s3err.ErrInternalError:
 		return iam.ErrCodeServiceFailureException
+	case s3err.ErrEntityTooLarge:
+		return "InvalidInput"
 	default:
 		return "IncompleteSignature"
 	}
@@ -1123,8 +1125,24 @@ func iamPolicyArn(policyName string) string {
 // res[5] contains the bucket and optional path after :::
 func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]string, error) {
 	var actions []string
+	hasVectorPolicy := false
 
 	for _, statement := range policy.Statement {
+		vectorOnly := len(statement.Action.Strings()) > 0
+		for _, action := range statement.Action.Strings() {
+			if !strings.HasPrefix(action, "s3vectors:") {
+				vectorOnly = false
+			}
+		}
+		if vectorOnly && (statement.Effect == policy_engine.PolicyEffectAllow || statement.Effect == policy_engine.PolicyEffectDeny) {
+			for _, resource := range statement.Resource.Strings() {
+				if resource == "*" || strings.HasPrefix(resource, "arn:aws:s3vectors:") {
+					hasVectorPolicy = true
+				}
+			}
+			continue
+		}
+
 		if statement.Effect != policy_engine.PolicyEffectAllow {
 			return nil, fmt.Errorf("not a valid effect: '%s'. Only 'Allow' is possible", statement.Effect)
 		}
@@ -1179,7 +1197,7 @@ func (e *EmbeddedIamApi) getActions(policy *policy_engine.PolicyDocument) ([]str
 		}
 	}
 
-	if len(actions) == 0 {
+	if len(actions) == 0 && !hasVectorPolicy {
 		return nil, fmt.Errorf("no valid actions found in policy document")
 	}
 	return actions, nil
@@ -2675,12 +2693,6 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 	if identity == nil || identity.Name == s3_constants.AccountAnonymousId {
 		return s3err.ErrAccessDenied
 	}
-	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {
-		return s3err.ErrNone
-	}
-	if identity.isAdmin() {
-		return s3err.ErrNone
-	}
 	// Self-target actions authorize against the target identity's ARN. The
 	// account segment stays empty so existing arn:aws:iam:::* wildcard
 	// grants keep matching.
@@ -2694,6 +2706,15 @@ func (iam *IdentityAccessManagement) AuthorizeIamAction(r *http.Request, identit
 			target = identity.Name
 		}
 		resource = fmt.Sprintf("arn:aws:iam:::user/%s", target)
+	}
+	if !identity.allowsPermissionBoundary(r, Action("iam:"+action), resource, "") {
+		return s3err.ErrAccessDenied
+	}
+	if !iam.selfServiceRequiresGrant && iamRequiresAdminForOthers(action) && (targetUserName == "" || targetUserName == identity.Name) {
+		return s3err.ErrNone
+	}
+	if identity.isAdmin() {
+		return s3err.ErrNone
 	}
 	return iam.VerifyActionPermission(r, identity, Action("iam:"+action), resource, "")
 }

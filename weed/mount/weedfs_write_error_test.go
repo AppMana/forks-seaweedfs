@@ -45,7 +45,7 @@ func TestAcceptedWriteUpdatesEntryAndDirtyBytes(t *testing.T) {
 				t.Fatalf("quota charged = %d", got)
 			}
 			got := make([]byte, len(data))
-			fh.dirtyPages.ReadDirtyDataAt(got, int64(offset), time.Now().Add(time.Second).UnixNano())
+			_, _ = fh.dirtyPages.ReadDirtyDataAt(got, int64(offset), time.Now().Add(time.Second).UnixNano())
 			if !bytes.Equal(got, data) {
 				t.Fatalf("dirty bytes = %q, want %q", got, data)
 			}

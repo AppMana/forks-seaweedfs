@@ -4,6 +4,7 @@ package elastic
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"strings"
@@ -55,6 +56,12 @@ type ElasticStore struct {
 
 func (store *ElasticStore) GetName() string {
 	return "elastic7"
+}
+
+// ListsUnordered reports that listings page by a hash of the entry path, not
+// by name.
+func (store *ElasticStore) ListsUnordered() bool {
+	return true
 }
 
 // Elastic8Store sorts listings on an indexed Id field since Elasticsearch 8 disallows _id fielddata.
@@ -163,6 +170,9 @@ func (store *ElasticStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 	if elastic.IsNotFound(err) {
 		return nil, filer_pb.ErrNotFound
 	}
+	if err != nil {
+		return nil, fmt.Errorf("find %s: %w", fullpath, err)
+	}
 	if searchResult != nil && searchResult.Found {
 		esEntry := &ESEntry{
 			ParentId: "",
@@ -171,7 +181,6 @@ func (store *ElasticStore) FindEntry(ctx context.Context, fullpath weed_util.Ful
 		err := jsoniter.Unmarshal(searchResult.Source, esEntry)
 		return esEntry.Entry, err
 	}
-	glog.ErrorfCtx(ctx, "find entry(%s),%v.", string(fullpath), err)
 	return nil, filer_pb.ErrNotFound
 }
 
@@ -184,6 +193,9 @@ func (store *ElasticStore) DeleteEntry(ctx context.Context, fullpath weed_util.F
 	// If we delete an entry at the top level, we should attempt to delete the corresponding Elasticsearch index.
 	if strings.Count(strFullpath, "/") == 1 {
 		entry, err2 := store.FindEntry(ctx, fullpath)
+		if err2 != nil && !errors.Is(err2, filer_pb.ErrNotFound) {
+			return err2
+		}
 		if err2 == nil && entry.IsDirectory() {
 			bucketIndex := indexPrefix + strFullpath[1:]
 			store.deleteIndex(ctx, bucketIndex)

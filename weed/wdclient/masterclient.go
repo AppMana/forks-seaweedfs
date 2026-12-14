@@ -72,6 +72,10 @@ func (p *masterVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []
 		func() error {
 			result = make(map[string][]Location)
 			lookupErrors = nil
+			epoch := p.masterClient.mapEpoch()
+			// Taken with the epoch: what the master answers is not cached over
+			// locations learned and set aside while it was asked.
+			asked := p.masterClient.vidMap.learnedSoFar()
 
 			// Per-attempt timeout bounds both master resolution and the RPC
 			// so a single attempt cannot consume the entire retry budget.
@@ -124,10 +128,9 @@ func (p *masterVolumeProvider) LookupVolumeIds(ctx context.Context, volumeIds []
 							ReadOnly:          masterLoc.ReadOnly,
 							ReadOnlyCanDelete: masterLoc.ReadOnlyCanDelete,
 						}
-						// Update cache with the location
-						p.masterClient.addLocation(uint32(vid), loc)
 						locations = append(locations, loc)
 					}
+					p.masterClient.fillLocations(uint32(vid), locations, epoch, asked)
 
 					if len(locations) > 0 {
 						result[vidOnly] = locations
@@ -176,6 +179,14 @@ type MasterClient struct {
 	OnLockRingUpdateLock sync.RWMutex
 	OnMasterChange       func(previous, current pb.ServerAddress)
 	OnMasterChangeLock   sync.RWMutex
+	// OnVolumeLocationChange hears, per pushed message, the vids loc added and
+	// the vids loc no longer serves in any form.
+	OnVolumeLocationChange     func(loc Location, addedVids, deletedVids []uint32)
+	OnVolumeLocationChangeLock sync.RWMutex
+	// OnVidMapReset fires when a (re)connect makes the master re-tell its view;
+	// removals made while disconnected are never pushed.
+	OnVidMapReset     func()
+	OnVidMapResetLock sync.RWMutex
 
 	// streamLock publishes the stream only after its registration send, so a
 	// leave sent afterwards never races that send.
@@ -187,6 +198,9 @@ type MasterClient struct {
 	// client to the master's list, so a server can connect and query masters
 	// before it is ready to be routed to.
 	announceCh chan struct{}
+
+	lancePort  uint32
+	s3Endpoint string
 
 	// Run callbacks separately so a blocked callback cannot stop volume
 	// location updates on the receive loop.
@@ -241,6 +255,18 @@ func (mc *MasterClient) queuePeerUpdate(update *master_pb.ClusterNodeUpdate, sta
 // registers itself on the master.
 func (mc *MasterClient) SetAnnounceCh(ch chan struct{}) {
 	mc.announceCh = ch
+}
+
+// SetLancePort advertises the port this S3 gateway serves its Lance Namespace
+// on. Must be called before KeepConnectedToMaster starts.
+func (mc *MasterClient) SetLancePort(port uint32) {
+	mc.lancePort = port
+}
+
+// SetS3Endpoint advertises the URL this S3 gateway serves the S3 API on. Must
+// be called before KeepConnectedToMaster starts.
+func (mc *MasterClient) SetS3Endpoint(endpoint string) {
+	mc.s3Endpoint = endpoint
 }
 
 // ListMasters returns the configured master addresses without waiting for a
@@ -319,8 +345,38 @@ func (mc *MasterClient) SetOnMasterChangeFn(fn func(previous, current pb.ServerA
 	mc.OnMasterChangeLock.Unlock()
 }
 
+func (mc *MasterClient) SetOnVolumeLocationChangeFn(fn func(loc Location, addedVids, deletedVids []uint32)) {
+	mc.OnVolumeLocationChangeLock.Lock()
+	mc.OnVolumeLocationChange = fn
+	mc.OnVolumeLocationChangeLock.Unlock()
+}
+
+func (mc *MasterClient) SetOnVidMapResetFn(fn func()) {
+	mc.OnVidMapResetLock.Lock()
+	mc.OnVidMapReset = fn
+	mc.OnVidMapResetLock.Unlock()
+}
+
+// resetVidMap starts a new vid map generation and tells OnVidMapReset.
+func (mc *MasterClient) resetVidMap() {
+	mc.vidMapClient.resetVidMap()
+	mc.OnVidMapResetLock.RLock()
+	fn := mc.OnVidMapReset
+	mc.OnVidMapResetLock.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 func (mc *MasterClient) tryAllMasters(ctx context.Context) {
-	var nextHintedLeader pb.ServerAddress
+	var nextHintedLeader, redirectedFrom pb.ServerAddress
+	// A canceled client keeps an address for unary queries (see below), so
+	// give back the redirecting master if the hinted leader never answered.
+	defer func() {
+		if ctx.Err() != nil && redirectedFrom != "" && mc.getCurrentMaster() == "" {
+			mc.setCurrentMaster(redirectedFrom)
+		}
+	}()
 	failedMasters := make(map[pb.ServerAddress]struct{})
 	mc.refreshMasters()
 	masterAddrs := mc.masterInstances()
@@ -339,6 +395,11 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 				return
 			default:
 				target := nextHintedLeader
+				// the redirecting master cannot serve leader-only calls
+				if current := mc.getCurrentMaster(); current != "" {
+					redirectedFrom = current
+				}
+				mc.setCurrentMaster("")
 				nextHintedLeader = mc.tryConnectToMaster(ctx, target)
 				if nextHintedLeader == "" {
 					// connection to target failed; remember it so we skip
@@ -352,6 +413,7 @@ func (mc *MasterClient) tryAllMasters(ctx context.Context) {
 		// only clear the serving address on an unintended disconnect.
 		if ctx.Err() == nil {
 			mc.setCurrentMaster("")
+			redirectedFrom = ""
 		}
 	}
 }
@@ -372,16 +434,22 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 		}
 		glog.V(1).Infof("%s.%s masterClient gRPC stream established to %s in %v", mc.FilerGroup, mc.clientType, master, time.Since(connectStartTime))
 
-		// The stream is usable for queries before registration, so callers
-		// blocked in GetMaster (e.g. loading a chunked filer.conf during
-		// startup) proceed while the announce gate still holds.
-		mc.setCurrentMaster(master)
-
 		if mc.announceCh != nil {
 			select {
 			case <-mc.announceCh:
-			case <-ctx.Done():
-				return ctx.Err()
+			default:
+				// The stream is usable for queries before registration, so
+				// callers blocked in GetMaster (e.g. loading a chunked
+				// filer.conf during startup) proceed while the announce gate
+				// still holds. Otherwise wait for the first answer: a follower
+				// only names the leader, and queries sent to it fail with
+				// "Not current leader".
+				mc.setCurrentMaster(master)
+				select {
+				case <-mc.announceCh:
+				case <-ctx.Done():
+					return ctx.Err()
+				}
 			}
 		}
 
@@ -394,6 +462,8 @@ func (mc *MasterClient) tryConnectToMaster(ctx context.Context, master pb.Server
 			ClientAddress: string(mc.clientHost),
 			Version:       version.Version(),
 			LeaveLockRing: mc.leavingLockRing,
+			LancePort:     mc.lancePort,
+			S3Endpoint:    mc.s3Endpoint,
 		})
 		if err == nil {
 			mc.stream = stream
@@ -639,12 +709,39 @@ func (mc *MasterClient) updateVidMap(resp *master_pb.KeepConnectedResponse) {
 		glog.V(2).Infof("%s.%s: %s masterClient removes ec volume %d", mc.FilerGroup, mc.clientType, loc.Url, deletedEcVid)
 		mc.deleteEcLocation(deletedEcVid, loc)
 	}
+	mc.notifyVolumeLocationChange(loc, resp.VolumeLocation)
 	glog.V(1).Infof("updateVidMap(%s) %s.%s: %s volume add local: %d, remote: %d, del: %d, add ec: %d del ec: %d",
 		resp.VolumeLocation.DataCenter, mc.FilerGroup, mc.clientType, loc.Url,
 		len(resp.VolumeLocation.NewVids)-len(resp.VolumeLocation.RemoteVids),
 		len(resp.VolumeLocation.RemoteVids),
 		len(resp.VolumeLocation.DeletedVids), len(resp.VolumeLocation.NewEcVids),
 		len(resp.VolumeLocation.DeletedEcVids))
+}
+
+// notifyVolumeLocationChange reports a removal only once loc serves the vid in
+// no form, since ec.encode and ec.decode add the new form before removing the
+// old one from the same server.
+func (mc *MasterClient) notifyVolumeLocationChange(loc Location, vl *master_pb.VolumeLocation) {
+	mc.OnVolumeLocationChangeLock.RLock()
+	fn := mc.OnVolumeLocationChange
+	mc.OnVolumeLocationChangeLock.RUnlock()
+	if fn == nil {
+		return
+	}
+	var added, deleted []uint32
+	for _, vids := range [][]uint32{vl.NewVids, vl.RemoteVids, vl.NewEcVids} {
+		added = append(added, vids...)
+	}
+	for _, vids := range [][]uint32{vl.DeletedVids, vl.DeletedEcVids} {
+		for _, vid := range vids {
+			if !mc.vidMap.hasLocation(vid, loc.Url) {
+				deleted = append(deleted, vid)
+			}
+		}
+	}
+	if len(added) > 0 || len(deleted) > 0 {
+		fn(loc, added, deleted)
+	}
 }
 
 func (mc *MasterClient) WithClient(ctx context.Context, streamingMode bool, fn func(client master_pb.SeaweedClient) error) error {

@@ -3,7 +3,6 @@ package operation
 import (
 	"bytes"
 	"context"
-	"crypto/md5"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -26,6 +25,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/stats"
+	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	util_http "github.com/seaweedfs/seaweedfs/weed/util/http"
 	util_http_client "github.com/seaweedfs/seaweedfs/weed/util/http/client"
@@ -57,7 +57,9 @@ type UploadOption struct {
 	Jwt               security.EncodedJwt
 	RetryForever      bool
 	Md5               string
-	WantMd5           bool // compute Content-MD5 from the data when Md5 is unset and the upload is not ciphered
+	WantMd5           bool   // compute Content-MD5 from the data when Md5 is unset and the upload is not ciphered
+	Digest            string // the target filer's digest, which Md5 is in; empty means this process's mode
+	ContentCrc32c     string // needle.ContentCrc32cHeader a replica forward carries; other uploads compute their own
 	BytesBuffer       *bytes.Buffer
 	SourceUrl         string                           // optional: for logging when reading from a remote source
 	MaxAttempts       int                              // <=0 uses the default
@@ -76,8 +78,16 @@ type UploadOption struct {
 	// through one of them again.
 	StalledServers *StalledServers
 
+	// BodyDeadline opts this upload into the body deadline (uploadBodyDeadline):
+	// a body still unsent past it is cut as back-pressure. Gateways that hold a
+	// client's chunk buffers set it (S3 chunk uploads, the filer's chunk loop);
+	// other callers (mount, filer.sync, filer.copy, UploadWithRetry) keep the
+	// stall watchdog only.
+	BodyDeadline bool
+
 	// stallWatchdogDisarmed turns the watchdog off for this upload's later
-	// attempts once it fired: a re-arm could burn every retry.
+	// attempts once it fired: a re-arm could burn every retry. The body
+	// deadline (uploadBodyDeadline), when opted into, still bounds them.
 	stallWatchdogDisarmed bool
 }
 
@@ -91,6 +101,11 @@ type UploadResult struct {
 	Gzip       uint32 `json:"gzip,omitempty"`
 	ContentMd5 string `json:"contentMd5,omitempty"`
 	RetryCount int    `json:"-"`
+	// AssignAuth is the assignment proof a filer returned with the volume
+	// assignment UploadWithRetry stored the data under, empty when it sent
+	// none. A filer serving a scoped token stores the chunk in an entry only
+	// when the request presents this proof in chunk_auth.
+	AssignAuth string `json:"-"`
 }
 
 func (uploadResult *UploadResult) ToPbFileChunk(fileId string, offset int64, tsNs int64) *filer_pb.FileChunk {
@@ -140,32 +155,76 @@ var (
 // the retry gate can decide on the status code instead of the message text.
 // StatusCode 0 means the request never got a response — a transport failure.
 type uploadStatusError struct {
-	StatusCode int
-	stalled    bool // the stall watchdog cancelled this attempt's request
-	err        error
+	StatusCode          int
+	refusedBeforeAppend bool
+	expiredBeforeAppend bool
+	stalled             bool // the stall watchdog or the body deadline cancelled this attempt's request
+	deadlineCut         bool // the body deadline, not the watchdog, made that cut
+	err                 error
 }
 
 func (e *uploadStatusError) Error() string { return e.err.Error() }
 func (e *uploadStatusError) Unwrap() error { return e.err }
 
+// Is matches ErrUploadStalled for a request the stall watchdog or the body
+// deadline cancelled before any response came back.
+func (e *uploadStatusError) Is(target error) bool {
+	return target == ErrUploadStalled && e.StatusCode == 0 && e.stalled
+}
+
+// ErrUploadStalled matches (with errors.Is) an upload the stall watchdog or the
+// body deadline cancelled before the volume server answered. Once its retries
+// are spent it is load, not a fault: the caller should back off and try again.
+var ErrUploadStalled = errors.New("upload stalled")
+
+// isBodyDeadlineCut reports whether the body deadline cancelled the upload
+// before any response came back. Unlike a watchdog cut, which blames one
+// wedged conn and is worth a retry on a fresh one, it says the link to that
+// holder crawls: asking it again only holds the buffer longer.
+func isBodyDeadlineCut(err error) bool {
+	var se *uploadStatusError
+	return errors.As(err, &se) && se.StatusCode == 0 && se.deadlineCut
+}
+
+// IsUploadBackpressure reports whether an upload failed because the cluster
+// is short of capacity rather than faulty: a volume server refused it for
+// lack of upload budget (IsUploadOverloaded), or its body crawled past the
+// body deadline. Such an error gets no same-holder retry and at most one
+// fresh assignment per chunk; then the client is told to slow down.
+func IsUploadBackpressure(err error) bool {
+	return IsUploadOverloaded(err) || isBodyDeadlineCut(err)
+}
+
+// IsUploadOverloaded reports whether a volume server refused the upload for
+// lack of capacity (429 or 503). Retrying the same holder right away only adds
+// to its load, so callers give it at most one fresh assignment.
+func IsUploadOverloaded(err error) bool {
+	var se *uploadStatusError
+	if errors.As(err, &se) {
+		return se.StatusCode == http.StatusTooManyRequests || se.StatusCode == http.StatusServiceUnavailable
+	}
+	return false
+}
+
 // ShouldReassignUpload reports whether an upload error means the client should
 // ask for a fresh volume assignment and retry on another volume.
 //
-// On the write path a volume server only 5xxs on a ReplicatedWrite failure
-// (local disk, replica peer down, or under-replication) — all of which a
-// different volume dodges — so any 5xx is reassignable. A status of 0 means the
-// assigned target never answered (down/unreachable, or the attempt timed out),
-// also reassignable. 429 means the server's upload admission stayed full for
-// its whole wait; another volume is the way around it. Any other 4xx is a
-// genuine client error and is surfaced. Errors without a status come from
-// the AssignVolume RPC or request setup; retry only transient transport ones.
+// Transport and 5xx failures retain their existing retry policy. A 429 is a
+// volume server's upload-limit refusal (volume servers before 503 used it), so
+// it gets a fresh assignment like the 503 that replaced it. A conflict
+// requires explicit proof that the upload was refused before append.
 func ShouldReassignUpload(err error) bool {
 	if err == nil {
 		return false
 	}
+	// Another assign gets the same verdict. The text below names the path, so
+	// a path with "transport" in it must not turn the verdict into a retry.
+	if errors.Is(err, filer_pb.ErrReadOnly) {
+		return false
+	}
 	var se *uploadStatusError
 	if errors.As(err, &se) {
-		return se.StatusCode == 0 || se.StatusCode == http.StatusTooManyRequests || se.StatusCode >= 500
+		return se.StatusCode == 0 || se.StatusCode >= 500 || se.StatusCode == http.StatusTooManyRequests || (se.StatusCode == http.StatusConflict && se.refusedBeforeAppend) || (se.StatusCode == http.StatusUnauthorized && se.expiredBeforeAppend)
 	}
 	return strings.Contains(err.Error(), "transport")
 }
@@ -190,6 +249,8 @@ type Uploader struct {
 	// response-header timeout: the watch's response timeout replaces that
 	// absolute bound, and waits only while the peer acknowledges nothing.
 	watchedHttpClient HTTPClient
+	// prepareData permits deterministic CPU-work timing at the preparation boundary.
+	prepareData func([]byte, *UploadOption) (*preparedUpload, error)
 	// fastUploadHosts records the wire rate of the last sizeable upload to
 	// each host, so a later upload stalling far below it can be blamed on
 	// that one connection rather than the link and get cancelled for a retry
@@ -237,12 +298,13 @@ func NewUploaderWithHttpClient(httpClient HTTPClient) *Uploader {
 // the request goes to, and every server holding a copy of the volume (the
 // primary first), which a replicated write passes through synchronously.
 type uploadAssignment struct {
-	fileId  string
-	host    string
-	auth    security.EncodedJwt
-	fsync   bool
-	servers []string // topology identities used by stall avoidance
-	holders []string // client-reachable addresses used by cleanup
+	fileId     string
+	host       string
+	auth       security.EncodedJwt
+	assignAuth string
+	fsync      bool
+	servers    []string // topology identities used by stall avoidance
+	holders    []string // client-reachable addresses used by cleanup
 }
 
 const (
@@ -279,7 +341,18 @@ func queueAbandonedCleanup(cleanup abandonedCleanup) {
 	abandonedCleanupQueue <- cleanup
 }
 
-func (uploader *Uploader) uploadWithRetryData(assignFn func(avoid []string) (uploadAssignment, error), uploadOption *UploadOption, data []byte) (fileId string, uploadResult *UploadResult, err error) {
+func (uploader *Uploader) uploadWithRetryData(assignFn func() (fileId string, host string, auth security.EncodedJwt, fsync bool, err error), uploadOption *UploadOption, data []byte) (fileId string, uploadResult *UploadResult, err error) {
+	return uploader.uploadWithRetryAssigned(func([]string) (uploadAssignment, error) {
+		fid, host, auth, fsync, assignErr := assignFn()
+		return uploadAssignment{fileId: fid, host: host, auth: auth, fsync: fsync}, assignErr
+	}, uploadOption, data)
+}
+
+func (uploader *Uploader) uploadWithRetryAssigned(assignFn func(avoid []string) (uploadAssignment, error), uploadOption *UploadOption, data []byte) (fileId string, uploadResult *UploadResult, err error) {
+	prepared, err := uploader.prepareUploadData(data, uploadOption)
+	if err != nil {
+		return "", nil, err
+	}
 	stalledServers := uploadOption.StalledServers
 	if stalledServers == nil {
 		stalledServers = NewStalledServers(time.Minute)
@@ -311,17 +384,19 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func(avoid []string) (upl
 			// The request addresses the filer, which authorizes it and mints the
 			// volume credential itself. The AssignVolume token is not a filer
 			// credential and gets the caller nowhere here.
-			if uploadOption.FilerJwt != nil {
-				uploadOption.Jwt = uploadOption.FilerJwt(true)
-			} else {
-				uploadOption.Jwt = security.EncodedJwt(util_http.JwtForFilerServer(true))
-			}
+			uploadOption.Jwt = filerWriteJwt(uploadOption)
 		}
 
-		uploadResult, err = uploader.retriedUploadData(context.Background(), data, uploadOption)
+		uploadResult, err = uploader.retriedUploadData(context.Background(), prepared, uploadOption)
 		if err != nil {
 			if !proxied {
 				stalledServers.NoteFailure(a.servers, err)
+				var se *uploadStatusError
+				isConflict := errors.As(err, &se) && se.StatusCode == http.StatusConflict
+				refusedBeforeWrite := isConflict || (errors.As(err, &se) && (se.StatusCode == http.StatusUnauthorized || se.StatusCode == http.StatusForbidden))
+				if isConflict && !se.refusedBeforeAppend {
+					fileId = a.fileId
+				}
 				// The holders may have stored the needle before the write failed,
 				// including a holder whose response stalled after its commit. The
 				// retry writes under a new file id, so nothing will name this one.
@@ -332,7 +407,7 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func(avoid []string) (upl
 				if len(holders) == 0 && a.host != "" {
 					holders = []string{a.host}
 				}
-				if len(holders) > 0 {
+				if !refusedBeforeWrite && len(holders) > 0 {
 					cleanup := abandonedCleanup{
 						holders: append([]string(nil), holders...),
 						fid:     a.fileId,
@@ -354,16 +429,47 @@ func (uploader *Uploader) uploadWithRetryData(assignFn func(avoid []string) (upl
 			return err
 		}
 		fileId = a.fileId
+		if uploadResult != nil {
+			uploadResult.AssignAuth = a.assignAuth
+		}
 		return nil
 	}
 
+	// A credential can expire while the first HTTP request is queued. Bound
+	// expiry-specific reassignment even when unrelated transient retries are
+	// intentionally unbounded. The third marked refusal is final.
+	expiryRefusals := 0
+	shouldRetry := func(err error) bool {
+		var statusErr *uploadStatusError
+		if errors.As(err, &statusErr) && statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend {
+			// A proxy upload already exhausted its bounded same-FID retries in
+			// retriedUploadData (with a fresh filer credential each time); the
+			// filer owns the FID, so a reassignment here is wrong, and counting
+			// exhausted groups would also inflate the refusal budget. Make it
+			// terminal; only direct uploads reassign.
+			if util_http.IsProxyChunkUrl(uploadOption.UploadUrl) {
+				return false
+			}
+			expiryRefusals++
+			return expiryRefusals < 3
+		}
+		return ShouldReassignUpload(err)
+	}
 	if uploadOption.RetryForever {
 		util.RetryUntil("uploadWithRetryForever", doUploadFunc, func(err error) (shouldContinue bool) {
 			glog.V(0).Infof("upload content: %v", err)
+			var statusErr *uploadStatusError
+			if errors.As(err, &statusErr) && (statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend)) {
+				return shouldRetry(err)
+			}
+			// Forever is for failures that clear. A read-only path does not.
+			if errors.Is(err, filer_pb.ErrReadOnly) {
+				return false
+			}
 			return true
 		})
 	} else {
-		err = util.RetryOnError("uploadWithRetry", ShouldReassignUpload, doUploadFunc)
+		err = util.RetryOnError("uploadWithRetry", shouldRetry, doUploadFunc)
 	}
 
 	return
@@ -396,11 +502,12 @@ func (uploader *Uploader) UploadWithRetry(filerClient filer_pb.FilerClient, assi
 	// verifies). Under cipher the server never sees the header, but the digest
 	// still becomes the chunk ETag.
 	if uploadOption.WantMd5 && uploadOption.Md5 == "" {
-		digest := md5.Sum(data)
-		uploadOption.Md5 = base64.StdEncoding.EncodeToString(digest[:])
+		uploadOption.Md5 = base64.StdEncoding.EncodeToString(util.Md5For(uploadOption.Digest, data))
 	}
 
-	fileId, uploadResult, err = uploader.uploadWithRetryData(func(avoid []string) (a uploadAssignment, err error) {
+	// Each attempt may assign a new file id; only the proof of the one the
+	// data was finally stored under is returned.
+	fileId, uploadResult, err = uploader.uploadWithRetryAssigned(func(avoid []string) (a uploadAssignment, err error) {
 		assignRequest.AvoidServers = avoid
 		// grpc assign volume
 		if grpcAssignErr := filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -412,10 +519,11 @@ func (uploader *Uploader) UploadWithRetry(filerClient filer_pb.FilerClient, assi
 				return assignErr
 			}
 			if resp.Error != "" {
-				return fmt.Errorf("assign volume failure %v: %v", assignRequest, resp.Error)
+				return fmt.Errorf("assign volume failure %v: %w", assignRequest, filer_pb.AssignVolumeResponseError(resp))
 			}
 
 			a.fileId, a.auth = resp.FileId, security.EncodedJwt(resp.Auth)
+			a.assignAuth = resp.AssignAuth
 			a.fsync = resp.Fsync
 			loc := resp.Location
 			a.host = filerClient.AdjustedUrl(loc)
@@ -436,9 +544,12 @@ func (uploader *Uploader) UploadWithRetry(filerClient filer_pb.FilerClient, assi
 }
 
 // Upload sends a POST request to a volume server to upload the content with adjustable compression level
-func (uploader *Uploader) UploadData(ctx context.Context, data []byte, option *UploadOption) (uploadResult *UploadResult, err error) {
-	uploadResult, err = uploader.retriedUploadData(ctx, data, option)
-	return
+func (uploader *Uploader) UploadData(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) {
+	prepared, err := uploader.prepareUploadData(data, option)
+	if err != nil {
+		return nil, err
+	}
+	return uploader.retriedUploadData(ctx, prepared, option)
 }
 
 // Upload sends a POST request to a volume server to upload the content with fast compression
@@ -458,11 +569,15 @@ func (uploader *Uploader) doUpload(ctx context.Context, reader io.Reader, option
 			return
 		}
 	}
-	uploadResult, uploadErr := uploader.retriedUploadData(ctx, data, option)
+	prepared, err := uploader.prepareUploadData(data, option)
+	if err != nil {
+		return nil, err, data
+	}
+	uploadResult, uploadErr := uploader.retriedUploadData(ctx, prepared, option)
 	return uploadResult, uploadErr, data
 }
 
-func (uploader *Uploader) retriedUploadData(ctx context.Context, data []byte, option *UploadOption) (uploadResult *UploadResult, err error) {
+func (uploader *Uploader) retriedUploadData(ctx context.Context, prepared *preparedUpload, option *UploadOption) (uploadResult *UploadResult, err error) {
 	// A stall disarms the watchdog for this upload's remaining attempts only;
 	// keep that on a per-call option so a caller reusing UploadOption starts
 	// the next upload armed.
@@ -479,8 +594,14 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, data []byte, op
 				return nil, ctx.Err()
 			case <-time.After(time.Millisecond * time.Duration(237*(i+1))):
 			}
+			// A filer credential minted for an earlier attempt can expire while
+			// that attempt streams its body or a replica forward fails, so
+			// every same-FID replay through the filer gets a fresh one.
+			if util_http.IsProxyChunkUrl(option.UploadUrl) {
+				option.Jwt = filerWriteJwt(option)
+			}
 		}
-		uploadResult, err = uploader.doUploadDataAttempt(ctx, data, option)
+		uploadResult, err = uploader.doUploadDataAttempt(ctx, prepared, option)
 		if err == nil {
 			uploadResult.RetryCount = i
 			return
@@ -488,9 +609,28 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, data []byte, op
 		if ctx.Err() != nil {
 			return nil, ctx.Err()
 		}
+		// An overloaded holder, or one whose body crawled past the body
+		// deadline, is not asked again from here: the caller's reassign loop
+		// decides whether one fresh assignment is worth it, so retries stay in
+		// one place and do not multiply while buffers are held. A watchdog cut
+		// keeps its retry: it blames one wedged conn, and the retry dials anew.
+		if IsUploadBackpressure(err) {
+			return nil, err
+		}
 		var statusErr *uploadStatusError
-		if errors.As(err, &statusErr) && statusErr.stalled {
-			option.stallWatchdogDisarmed = true
+		if errors.As(err, &statusErr) {
+			// A marked-expiry 401 is terminal here only for a direct volume
+			// upload: its assignment JWT is spent, so recovery needs a fresh
+			// assignment (uploadWithRetryData). A filer-proxy upload instead
+			// mints a fresh volume JWT on each forwarded request, so a bounded
+			// same-FID retry is enough and reassignment is both unnecessary and
+			// wrong (the proxy owns the FID). Keep that same-FID retry for it.
+			if statusErr.StatusCode == http.StatusConflict || (statusErr.StatusCode == http.StatusUnauthorized && statusErr.expiredBeforeAppend && !util_http.IsProxyChunkUrl(option.UploadUrl)) {
+				return nil, err
+			}
+			if statusErr.stalled {
+				option.stallWatchdogDisarmed = true
+			}
 		}
 		glog.WarningfCtx(ctx, "uploading %d to %s: %v", i, option.UploadUrl, err)
 	}
@@ -499,7 +639,7 @@ func (uploader *Uploader) retriedUploadData(ctx context.Context, data []byte, op
 
 // doUploadDataAttempt is one upload attempt, bounded by option.AttemptTimeout
 // so a volume server that stops reading cannot hold it forever.
-func (uploader *Uploader) doUploadDataAttempt(ctx context.Context, data []byte, option *UploadOption) (*UploadResult, error) {
+func (uploader *Uploader) doUploadDataAttempt(ctx context.Context, prepared *preparedUpload, option *UploadOption) (*UploadResult, error) {
 	if option.AttemptTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, option.AttemptTimeout)
@@ -516,10 +656,42 @@ func (uploader *Uploader) doUploadDataAttempt(ctx context.Context, data []byte, 
 		option.progress = watch
 		defer func() { option.progress = nil }()
 	}
-	return uploader.doUploadData(ctx, data, option)
+	return uploader.doUploadData(ctx, prepared, option)
 }
 
-func (uploader *Uploader) doUploadData(ctx context.Context, data []byte, option *UploadOption) (uploadResult *UploadResult, err error) {
+// filerWriteJwt mints the filer write credential for a proxy chunk upload.
+func filerWriteJwt(option *UploadOption) security.EncodedJwt {
+	if option.FilerJwt != nil {
+		return option.FilerJwt(true)
+	}
+	return security.EncodedJwt(util_http.JwtForFilerServer(true))
+}
+
+// isGenericBinaryMimeType reports a content type that says nothing about the bytes,
+// such as the application/octet-stream most S3 clients send for unknown files.
+func isGenericBinaryMimeType(mimeType string) bool {
+	mediaType, _, _ := strings.Cut(mimeType, ";")
+	switch strings.ToLower(strings.TrimSpace(mediaType)) {
+	case "", "application/octet-stream", "binary/octet-stream":
+		return true
+	}
+	return false
+}
+
+// preparedUpload owns the transformed bytes for one buffered chunk. Reusing it
+// across attempts keeps compression and encryption outside assigned JWT lifetimes.
+type preparedUpload struct {
+	mimeType      string
+	data          []byte
+	clearSize     int
+	gzip          bool
+	cipherKey     []byte
+	contentCrc32c string
+}
+
+func prepareUploadData(data []byte, option *UploadOption) (prepared *preparedUpload, err error) {
+	localOption := *option
+	option = &localOption
 	contentIsGzipped := option.IsInputCompressed
 	shouldGzipNow := false
 	if !option.IsInputCompressed && !option.IsReplication {
@@ -530,13 +702,13 @@ func (uploader *Uploader) doUploadData(ctx context.Context, data []byte, option 
 				option.MimeType = ""
 			}
 		}
-		if shouldBeCompressed, iAmSure := util.IsCompressableFileType(filepath.Base(option.Filename), option.MimeType); iAmSure && shouldBeCompressed {
+		if shouldBeCompressed, iAmSure := util.IsCompressableFileType(filepath.Ext(option.Filename), option.MimeType); iAmSure && shouldBeCompressed {
 			shouldGzipNow = true
-		} else if !iAmSure && option.MimeType == "" && len(data) > 16*1024 {
+		} else if !iAmSure && isGenericBinaryMimeType(option.MimeType) && len(data) > 16*1024 {
 			var compressed []byte
 			compressed, err = util.GzipData(data[0:128])
 			if err != nil {
-				return
+				return nil, err
 			}
 			shouldGzipNow = len(compressed)*10 < 128*9 // can not compress to less than 90%
 		}
@@ -552,7 +724,7 @@ func (uploader *Uploader) doUploadData(ctx context.Context, data []byte, option 
 		compressed, compressErr := util.GzipData(data)
 		// fmt.Printf("data is compressed from %d ==> %d\n", len(data), len(compressed))
 		if compressErr == nil {
-			if len(compressed) < len(data) {
+			if len(compressed)*10 < len(data)*9 {
 				data = compressed
 				contentIsGzipped = true
 			}
@@ -562,22 +734,54 @@ func (uploader *Uploader) doUploadData(ctx context.Context, data []byte, option 
 		clearData, err = util.DecompressData(data)
 		if err == nil {
 			clearDataLen = len(clearData)
+		} else {
+			// The volume server falls back to the raw bytes as well.
+			clearData = data
 		}
 	}
 
+	prepared = &preparedUpload{data: data, clearSize: clearDataLen, gzip: contentIsGzipped, mimeType: option.MimeType}
 	if option.Cipher {
-		// encrypt(gzip(data))
-
-		// encrypt
-		cipherKey := util.GenCipherKey()
-		encryptedData, encryptionErr := util.Encrypt(data, cipherKey)
-		if encryptionErr != nil {
-			err = fmt.Errorf("encrypt input: %w", encryptionErr)
-			return
+		prepared.cipherKey = util.GenCipherKey()
+		prepared.data, err = util.Encrypt(data, prepared.cipherKey)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt input: %w", err)
 		}
+	}
+	prepared.contentCrc32c = uploadContentCrc32c(option, prepared, clearData)
+	return prepared, nil
+}
 
+// uploadContentCrc32c is the needle.ContentCrc32cHeader for a prepared upload:
+// the checksum of the bytes the volume server checks, which are the clear data
+// it gunzips the body to, or the ciphertext, which it never sees as gzip. A
+// replica forward has no clear data and carries the primary's checked value.
+func uploadContentCrc32c(option *UploadOption, prepared *preparedUpload, clearData []byte) string {
+	switch {
+	case option.IsReplication:
+		return option.ContentCrc32c
+	case prepared.cipherKey != nil:
+		return needle.ContentCrc32c(prepared.data)
+	default:
+		return needle.ContentCrc32c(clearData)
+	}
+}
+
+func (uploader *Uploader) prepareUploadData(data []byte, option *UploadOption) (*preparedUpload, error) {
+	if uploader.prepareData != nil {
+		return uploader.prepareData(data, option)
+	}
+	return prepareUploadData(data, option)
+}
+
+func (uploader *Uploader) doUploadData(ctx context.Context, prepared *preparedUpload, option *UploadOption) (uploadResult *UploadResult, err error) {
+	localOption := *option
+	option = &localOption
+	option.MimeType = prepared.mimeType
+
+	if prepared.cipherKey != nil {
 		// upload data
-		uploadResult, err = uploader.upload_content(ctx, encryptedData, len(encryptedData), &UploadOption{
+		uploadResult, err = uploader.upload_content(ctx, prepared.data, len(prepared.data), &UploadOption{
 			UploadUrl:             option.UploadUrl,
 			Filename:              "",
 			Cipher:                false,
@@ -585,8 +789,11 @@ func (uploader *Uploader) doUploadData(ctx context.Context, data []byte, option 
 			MimeType:              "",
 			PairMap:               nil,
 			Jwt:                   option.Jwt,
+			Digest:                option.Digest,
+			ContentCrc32c:         prepared.contentCrc32c,
 			BytesBuffer:           option.BytesBuffer,
 			progress:              option.progress,
+			BodyDeadline:          option.BodyDeadline,
 			stallWatchdogDisarmed: option.stallWatchdogDisarmed,
 		})
 		if uploadResult == nil {
@@ -594,34 +801,38 @@ func (uploader *Uploader) doUploadData(ctx context.Context, data []byte, option 
 		}
 		uploadResult.Name = option.Filename
 		uploadResult.Mime = option.MimeType
-		uploadResult.CipherKey = cipherKey
+		uploadResult.CipherKey = prepared.cipherKey
 		// The volume server only ever hashes the ciphertext it stored, so the
 		// chunk ETag has to come from the caller's plaintext digest.
 		uploadResult.ContentMd5 = option.Md5
-		uploadResult.Size = uint32(clearDataLen)
-		if contentIsGzipped {
+		uploadResult.Size = uint32(prepared.clearSize)
+		if prepared.gzip {
 			uploadResult.Gzip = 1
 		}
 	} else {
 		// upload data
-		uploadResult, err = uploader.upload_content(ctx, data, len(data), &UploadOption{
+		uploadResult, err = uploader.upload_content(ctx, prepared.data, len(prepared.data), &UploadOption{
 			UploadUrl:             option.UploadUrl,
 			Filename:              option.Filename,
 			Cipher:                false,
-			IsInputCompressed:     contentIsGzipped,
+			IsInputCompressed:     prepared.gzip,
+			IsReplication:         option.IsReplication,
 			MimeType:              option.MimeType,
 			PairMap:               option.PairMap,
 			Jwt:                   option.Jwt,
 			Md5:                   option.Md5,
+			Digest:                option.Digest,
+			ContentCrc32c:         prepared.contentCrc32c,
 			BytesBuffer:           option.BytesBuffer,
 			progress:              option.progress,
+			BodyDeadline:          option.BodyDeadline,
 			stallWatchdogDisarmed: option.stallWatchdogDisarmed,
 		})
 		if uploadResult == nil {
 			return
 		}
-		uploadResult.Size = uint32(clearDataLen)
-		if contentIsGzipped {
+		uploadResult.Size = uint32(prepared.clearSize)
+		if prepared.gzip {
 			uploadResult.Gzip = 1
 		}
 	}
@@ -640,7 +851,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 	// properly handling non-ASCII characters and special characters
 	h.Set("Content-Disposition", mime.FormatMediaType("form-data", map[string]string{"name": "file", "filename": option.Filename}))
 	h.Set("Idempotency-Key", option.UploadUrl)
-	if option.MimeType == "" {
+	if option.MimeType == "" && !option.IsReplication {
 		option.MimeType = mime.TypeByExtension(strings.ToLower(filepath.Ext(option.Filename)))
 	}
 	if option.MimeType != "" {
@@ -649,7 +860,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 	if option.IsInputCompressed {
 		h.Set("Content-Encoding", "gzip")
 	}
-	if option.Md5 != "" {
+	if option.Md5 != "" && !util.DigestIsSha256For(option.Digest) {
 		h.Set("Content-MD5", option.Md5)
 	}
 
@@ -700,6 +911,9 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 	for k, v := range option.PairMap {
 		req.Header.Set(k, v)
 	}
+	if option.ContentCrc32c != "" {
+		req.Header.Set(needle.ContentCrc32cHeader, option.ContentCrc32c)
+	}
 	if option.Jwt != "" {
 		req.Header.Set("Authorization", security.BearerPrefix+string(option.Jwt))
 	}
@@ -749,6 +963,42 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 			}
 		})
 	}
+	// The body deadline, when the caller opted into it (BodyDeadline), bounds
+	// the send alongside the watchdog when that is armed: whichever fires
+	// first cancels. It catches what the watchdog cannot — an unproven host, a
+	// host whose slow mark stretches the watchdog budget, an attempt after the
+	// watchdog disarmed — and, since a slow link is not one bad conn, it
+	// leaves fastUploadHosts alone.
+	// Each arming checks the body it was armed for, so a timer that fires
+	// across the inner retry's body swap cannot misjudge the fresh body.
+	var cutByBodyDeadline atomic.Bool
+	bodyDeadlineFired := func() {
+		if !uploadDone.CompareAndSwap(false, true) {
+			return
+		}
+		cutByBodyDeadline.Store(true)
+		glog.WarningfCtx(ctx, "upload %d bytes to %s still sending its body after %v, cancelling", originalDataSize, option.UploadUrl, uploadBodyDeadline(bodySize))
+		cancelUpload()
+	}
+	// The deadline runs from before httpClient.Do, so it also counts the dial
+	// and TLS handshake, not only the body's time on the wire.
+	armBodyDeadline := func(sentAt *atomic.Int64) *time.Timer {
+		if !option.BodyDeadline {
+			return nil
+		}
+		return time.AfterFunc(uploadBodyDeadline(bodySize), func() {
+			if sentAt.Load() == 0 {
+				bodyDeadlineFired()
+			}
+		})
+	}
+	stopBodyDeadline := func(t *time.Timer) {
+		if t != nil {
+			t.Stop()
+		}
+	}
+	bodyTimer := armBodyDeadline(bodySentAt)
+	defer func() { stopBodyDeadline(bodyTimer) }()
 
 	// print("+")
 	client := uploader.httpClient
@@ -757,9 +1007,15 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 	}
 	started := time.Now()
 	resp, post_err := client.Do(req)
+	// A response, or a failure, ends the send: from here the wait is the
+	// server's, bounded by the transport's response header timeout.
+	stopBodyDeadline(bodyTimer)
 	defer util_http.CloseResponse(resp)
 	if post_err != nil {
+		// The three ways a pooled conn the server has closed can fail: which
+		// one depends on when its close reached this side.
 		if strings.Contains(post_err.Error(), "connection reset by peer") ||
+			strings.Contains(post_err.Error(), "broken pipe") ||
 			strings.Contains(post_err.Error(), "use of closed network connection") {
 			glog.V(1).InfofCtx(ctx, "repeat error upload request %s: %v", option.UploadUrl, post_err)
 			stats.FilerHandlerCounter.WithLabelValues(stats.RepeatErrorUploadContent).Inc()
@@ -780,8 +1036,12 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 					if stallTimer != nil && !uploadDone.Load() {
 						stallTimer.Reset(uploadStallTimeout(bodySize, mark.(fastHostMark).bps))
 					}
+					if !uploadDone.Load() {
+						bodyTimer = armBodyDeadline(bodySentAt)
+					}
 					req.Body = &watchdogBody{ReadCloser: newBody, sentAt: bodySentAt}
 					resp, post_err = client.Do(req)
+					stopBodyDeadline(bodyTimer)
 					defer util_http.CloseResponse(resp)
 				} else {
 					glog.V(1).InfofCtx(ctx, "skip inner retry for %s: GetBody returned %v", option.UploadUrl, gbErr)
@@ -796,7 +1056,8 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 			post_err = stalled
 		}
 		stats.UploadErrorCounter.WithLabelValues("0").Inc()
-		return nil, &uploadStatusError{StatusCode: 0, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
+		cut := reqCtx.Err() != nil && ctx.Err() == nil
+		return nil, &uploadStatusError{StatusCode: 0, stalled: cut, deadlineCut: cut && cutByBodyDeadline.Load(), err: fmt.Errorf("upload %s %d bytes to %v: %v", option.Filename, originalDataSize, option.UploadUrl, post_err)}
 	}
 	// Rate is bounded by elapsed-to-response: the server cannot answer before
 	// the body lands, so this can only understate link speed — a drain-time
@@ -817,7 +1078,7 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 			uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})
 		}
 		ret.ETag = etag
-		ret.ContentMd5 = resp.Header.Get("Content-MD5")
+		ret.ContentMd5 = uploadedContentMd5(resp, option)
 		return &ret, nil
 	}
 
@@ -828,28 +1089,33 @@ func (uploader *Uploader) upload_content(ctx context.Context, payload []byte, or
 		respStallTimer := time.AfterFunc(uploadStallMinWait, stallFired)
 		defer respStallTimer.Stop()
 	}
+	refusedBeforeAppend := resp.StatusCode == http.StatusConflict && resp.Header.Get(util_http.WriteOutcomeHeader) == util_http.WriteOutcomeRefusedBeforeAppend
+	expiredBeforeAppend := resp.StatusCode == http.StatusUnauthorized && resp.Header.Get(util_http.WriteOutcomeHeader) == util_http.WriteOutcomeExpiredJwtBeforeAppend
 	resp_body, ra_err := io.ReadAll(resp.Body)
 	uploadDone.Store(true)
 	if ra_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, stalled: reqCtx.Err() != nil && ctx.Err() == nil, err: fmt.Errorf("read response body %v: %w", option.UploadUrl, ra_err)}
 	}
 
 	unmarshal_err := json.Unmarshal(resp_body, &ret)
 	if unmarshal_err != nil {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
 		glog.ErrorfCtx(ctx, "unmarshal %s: %v", option.UploadUrl, string(resp_body))
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, err: fmt.Errorf("unmarshal %v: %w", option.UploadUrl, unmarshal_err)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, err: fmt.Errorf("unmarshal %v: %w", option.UploadUrl, unmarshal_err)}
+	}
+	if (resp.StatusCode == http.StatusConflict || expiredBeforeAppend) && ret.Error == "" {
+		ret.Error = http.StatusText(resp.StatusCode)
 	}
 	if ret.Error != "" {
 		stats.UploadErrorCounter.WithLabelValues(strconv.Itoa(resp.StatusCode)).Inc()
-		return nil, &uploadStatusError{StatusCode: resp.StatusCode, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
+		return nil, &uploadStatusError{StatusCode: resp.StatusCode, refusedBeforeAppend: refusedBeforeAppend, expiredBeforeAppend: expiredBeforeAppend, err: fmt.Errorf("unmarshalled error %v: %v", option.UploadUrl, ret.Error)}
 	}
 	if bps := uploadObservedBps(bodySize, movedIn); bps > 0 {
 		uploader.fastUploadHosts.Store(req.URL.Host, fastHostMark{at: time.Now().UnixNano(), bps: bps})
 	}
 	ret.ETag = etag
-	ret.ContentMd5 = resp.Header.Get("Content-MD5")
+	ret.ContentMd5 = uploadedContentMd5(resp, option)
 	return &ret, nil
 }
 
@@ -945,6 +1211,29 @@ func uploadStallTimeout(size, bps int64) time.Duration {
 	return uploadStallMinWait
 }
 
+var (
+	// uploadBodyMinWait is the floor of the body deadline, which only uploads
+	// that set UploadOption.BodyDeadline get: S3 chunk uploads (relay and
+	// gateway fan-out) and the filer's chunk loop.
+	//
+	// Invariant: it stays above the volume server's volumeClientUploadWaitCap
+	// (5s), so a holder that parks an opted-in body while it waits for upload
+	// budget answers 503 before the deadline cuts the request off as a stall.
+	uploadBodyMinWait = 10 * time.Second
+	// uploadBodyMinBytesPerSec is the slowest rate a body may cross the link
+	// at, the same floor a volume server's replica forward allows
+	// (replicaMinBytesPerSec in weed/topology/store_replicate.go).
+	uploadBodyMinBytesPerSec int64 = 1 << 20
+)
+
+// uploadBodyDeadline is the most an opted-in upload's body of size bytes may
+// take to send, proven host or not: the floor plus the time the body needs at
+// uploadBodyMinBytesPerSec. A body still unsent past it holds the caller's
+// buffer on a link too slow to be worth waiting on.
+func uploadBodyDeadline(size int64) time.Duration {
+	return uploadBodyMinWait + time.Duration(size*1000/uploadBodyMinBytesPerSec)*time.Millisecond
+}
+
 // uploadObservedBps returns the wire rate a completed upload proved on its
 // host, or 0 when the body was too small to measure. Elapsed-to-response can
 // only understate the link's speed, which keeps the mark — and the stall
@@ -974,4 +1263,14 @@ func (b *watchdogBody) Read(p []byte) (int, error) {
 func (b *watchdogBody) Close() error {
 	b.sentAt.Store(time.Now().UnixNano())
 	return b.ReadCloser.Close()
+}
+
+// uploadedContentMd5 is the Content-MD5 the volume server checked and echoed.
+// Under digest sha256 the digest is not an MD5 and is never sent, so the
+// caller's own digest stands.
+func uploadedContentMd5(resp *http.Response, option *UploadOption) string {
+	if util.DigestIsSha256For(option.Digest) {
+		return option.Md5
+	}
+	return resp.Header.Get("Content-MD5")
 }

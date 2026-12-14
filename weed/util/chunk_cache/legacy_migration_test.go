@@ -11,7 +11,7 @@ import (
 
 func TestLegacyCacheMigrationPreservesSourceAndSurvivesRestart(t *testing.T) {
 	source, target := t.TempDir(), t.TempDir()
-	old := NewTieredChunkCache(0, source, 64, 1024)
+	old := NewTieredChunkCache(0, source, 64, 1024, nil)
 	const id = "42,0100000002"
 	payload := bytes.Repeat([]byte("legacy payload"), 100)
 	old.SetChunk(id, payload)
@@ -58,7 +58,7 @@ func TestLegacyCacheMigrationPreservesSourceAndSurvivesRestart(t *testing.T) {
 
 func TestLegacyCacheMigrationRejectsBudgetAndCancellation(t *testing.T) {
 	source := t.TempDir()
-	old := NewTieredChunkCache(0, source, 64, 1024)
+	old := NewTieredChunkCache(0, source, 64, 1024, nil)
 	old.SetChunk("42,0100000002", bytes.Repeat([]byte("x"), 1300))
 	old.Shutdown()
 	next := NewSharedTieredChunkCache(0, t.TempDir(), "migration", 64, 128, 1024)

@@ -35,6 +35,17 @@ func isExtractZip(r *http.Request) bool {
 		r.Header.Get(s3_constants.SeaweedFSExtract) == "zip"
 }
 
+// extractZipRoot is the directory members land under: the request path when it
+// ends in "/", otherwise its parent, so the path can name the archive. It is
+// cleaned so the JWT scope check and the writes agree on dot segments.
+func extractZipRoot(r *http.Request) string {
+	root := r.URL.Path
+	if !strings.HasSuffix(root, "/") {
+		root = path.Dir(root)
+	}
+	return strings.TrimSuffix(path.Clean(root), "/")
+}
+
 // extractZipArchive writes a posted archive's members as individual entries
 // under the target directory, like AWS Snowball's auto-extract. The archive
 // itself is only stored when ?extract.keep=true.
@@ -81,11 +92,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		return
 	}
 
-	root := r.URL.Path
-	if !strings.HasSuffix(root, "/") {
-		root = path.Dir(root)
-	}
-	root = strings.TrimSuffix(root, "/")
+	root := extractZipRoot(r)
 
 	query := r.URL.Query()
 	chunkSize := fs.requestChunkSize(query)
@@ -119,7 +126,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		if memberSO.DiskType == "" {
 			memberSO.DiskType = fs.option.DiskType
 		}
-		if strings.HasPrefix(writePath, "/etc") {
+		if util.IsEqualOrUnder(writePath, filer.DirectoryEtcRoot) {
 			memberSO.SaveInside = true
 		}
 		return memberSO, nil
@@ -153,7 +160,7 @@ func (fs *FilerServer) extractZipArchive(ctx context.Context, w http.ResponseWri
 		}
 	}
 
-	if query.Get("extract.keep") == "true" && archiveName != "." && archiveName != "/" {
+	if query.Get("extract.keep") == "true" && archiveName != "." && archiveName != ".." && archiveName != "/" {
 		mode := os.FileMode(0660)
 		if modeStr := query.Get("mode"); modeStr != "" {
 			if parsed, parseErr := strconv.ParseUint(modeStr, 8, 32); parseErr == nil {
@@ -259,7 +266,7 @@ func (fs *FilerServer) saveExtractedEntry(ctx context.Context, destPath string, 
 	// multipart upload; the declared size keeps a corrupt archive from
 	// buffering more than it advertised.
 	if so.SaveInside {
-		if memberSize < 0 || memberSize > filer.ZipExtractMaxBytes {
+		if memberSize < 0 || memberSize > saveInsideMaxBytes {
 			return nil, fmt.Errorf("zip member %s size %d out of bounds", fileName, memberSize)
 		}
 		var buf bytes.Buffer

@@ -159,19 +159,32 @@ func foldAppendTail(ctx context.Context, chunks, group []*filer_pb.FileChunk, re
 	return out, nil
 }
 
+func nonMutatingChunkId(c *filer_pb.FileChunk) string {
+	if c == nil {
+		return ""
+	}
+	if c.FileId != "" {
+		return c.FileId
+	}
+	return (&filer_pb.FileChunk{Fid: c.Fid}).GetFileIdString()
+}
+
 // coalesceAppendedTail is coalesceAppendTail against this mount's volumes,
 // judged committed by the handle's last filer-acknowledged entry, and bounded
 // by appendTailFoldBudget so a slow cluster delays no flush.
 func (wfs *WFS) coalesceAppendedTail(fileFullPath util.FullPath, fh *FileHandle, chunks, manifests []*filer_pb.FileChunk) []*filer_pb.FileChunk {
+	if len(chunks) <= appendTailMaxRun {
+		return chunks
+	}
 	base := fh.baseEntry.Load()
 	if base == nil {
 		return chunks
 	}
 	held := make(map[string]bool, len(base.GetChunks()))
 	for _, c := range base.GetChunks() {
-		held[c.GetFileIdString()] = true
+		held[nonMutatingChunkId(c)] = true
 	}
-	committed := func(c *filer_pb.FileChunk) bool { return held[c.GetFileIdString()] }
+	committed := func(c *filer_pb.FileChunk) bool { return held[nonMutatingChunkId(c)] }
 	group := appendTailGroup(chunks, manifests, committed, wfs.option.ChunkSizeLimit)
 	if group == nil {
 		return chunks

@@ -18,7 +18,7 @@ func TestKernelAttributeNotificationPreservesDirtyWrites(t *testing.T) {
 	inode := wfs.inodeToPath.Lookup(util.FullPath("/dir/file"), time.Now().Unix(), false, false, 0, false)
 	fh, _, _, _ := wfs.fhMap.AcquireFileHandle(wfs, inode, &filer_pb.Entry{Name: "file", Attributes: &filer_pb.FuseAttributes{FileSize: 100}}, 0, 0)
 	want := []byte("local-dirty")
-	if err := fh.dirtyPages.AddPage(100, want, false, 2000); err != nil {
+	if _, err := fh.dirtyPages.AddPage(100, want, false, 2000); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(fh.dirtyPages.Destroy)
@@ -39,8 +39,8 @@ func TestKernelAttributeNotificationPreservesDirtyWrites(t *testing.T) {
 	wfs.metaCache.WaitForEntryInvalidations()
 	wfs.waitForKernelNotifications()
 	got := make([]byte, len(want))
-	stop := fh.dirtyPages.ReadDirtyDataAt(got, 100, 0)
-	if stop != int64(100+len(want)) || !bytes.Equal(got, want) || fh.GetEntry().Attributes.FileSize != uint64(100+len(want)) {
+	stop, readErr := fh.dirtyPages.ReadDirtyDataAt(got, 100, 0)
+	if readErr != nil || stop != int64(100+len(want)) || !bytes.Equal(got, want) || fh.GetEntry().Attributes.FileSize != uint64(100+len(want)) {
 		t.Fatalf("notification lost local dirty bytes: stop=%d data=%q size=%d", stop, got, fh.GetEntry().Attributes.FileSize)
 	}
 	if len(notifier.calls) != 1 || notifier.calls[0].inode != inode || notifier.calls[0].offset >= 0 {

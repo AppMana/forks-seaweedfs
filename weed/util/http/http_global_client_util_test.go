@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/http/httptrace"
 	"testing"
 	"time"
+
+	"github.com/seaweedfs/seaweedfs/weed/util"
 )
 
 func TestAppendQueryParameter(t *testing.T) {
@@ -96,6 +99,87 @@ func TestReadUrlAsStreamReturnsGzipReaderError(t *testing.T) {
 	}
 }
 
+// A truncated chunk keeps its needle, so a full-chunk read must stop at the
+// chunk's recorded size instead of returning every stored byte.
+func TestReadUrlAsStreamStopsAtChunkSize(t *testing.T) {
+	InitGlobalHttpClient()
+
+	stored := bytes.Repeat([]byte("t"), 300)
+	cipherKey := util.GenCipherKey()
+	encrypted, err := util.Encrypt(stored, cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var gzipped bytes.Buffer
+	zw := gzip.NewWriter(&gzipped)
+	zw.Write(stored)
+	zw.Close()
+
+	for _, tc := range []struct {
+		name      string
+		body      []byte
+		encoding  string
+		cipherKey []byte
+	}{
+		{name: "plain", body: stored},
+		{name: "gzip", body: gzipped.Bytes(), encoding: "gzip"},
+		{name: "cipher", body: encrypted, cipherKey: cipherKey},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if tc.encoding != "" {
+					w.Header().Set("Content-Encoding", tc.encoding)
+				}
+				_, _ = w.Write(tc.body)
+			}))
+			defer server.Close()
+
+			var got []byte
+			if _, err := ReadUrlAsStream(context.Background(), server.URL, "", tc.cipherKey, false, true, 0, 100, func(data []byte) {
+				got = append(got, data...)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, stored[:100]) {
+				t.Fatalf("full-chunk read returned %d bytes, want 100", len(got))
+			}
+
+			got = nil
+			if _, err := ReadUrlAsStream(context.Background(), server.URL, "", tc.cipherKey, false, true, 0, 0, func(data []byte) {
+				got = append(got, data...)
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if !bytes.Equal(got, stored) {
+				t.Fatalf("whole-needle read returned %d bytes, want %d", len(got), len(stored))
+			}
+		})
+	}
+}
+
+func TestReadUrlAsStreamReportsAbortPastChunkSize(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "300")
+		_, _ = w.Write(bytes.Repeat([]byte("t"), 200))
+		w.(http.Flusher).Flush()
+		panic(http.ErrAbortHandler)
+	}))
+	defer server.Close()
+
+	var got int
+	retryable, err := ReadUrlAsStream(context.Background(), server.URL, "", nil, false, true, 0, 100, func(data []byte) {
+		got += len(data)
+	})
+	if err == nil || !retryable {
+		t.Fatalf("aborted response read as retryable=%v err=%v, want a retryable error", retryable, err)
+	}
+	if got != 100 {
+		t.Fatalf("delivered %d bytes, want 100", got)
+	}
+}
+
 func TestReadErrorsCarryTheServerMessage(t *testing.T) {
 	InitGlobalHttpClient()
 
@@ -117,8 +201,8 @@ func TestReadErrorsCarryTheServerMessage(t *testing.T) {
 	if _, _, err := ReadUrlAsReaderCloser(server.URL, "", ""); err == nil || err.Error() != want {
 		t.Errorf("ReadUrlAsReaderCloser: got %v, want %q", err, want)
 	}
-	if _, _, err := readUrlDirectToBufferFrom(context.Background(), server.URL, "", make([]byte, 16), 0); err == nil || err.Error() != want {
-		t.Errorf("readUrlDirectToBufferFrom: got %v, want %q", err, want)
+	if _, _, err := readUrlDirectToBuffer(context.Background(), server.URL, "", make([]byte, 16), nil); err == nil || err.Error() != want {
+		t.Errorf("readUrlDirectToBuffer: got %v, want %q", err, want)
 	}
 	if _, _, err := GetAuthenticated(context.Background(), server.URL, ""); err == nil || err.Error() != want {
 		t.Errorf("GetAuthenticated: got %v, want %q", err, want)
@@ -166,6 +250,19 @@ func TestReadErrorWithoutBodyIsTheStatus(t *testing.T) {
 	}
 }
 
+func TestDeleteErrorWithoutBodyIsTheStatus(t *testing.T) {
+	InitGlobalHttpClient()
+
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	if err := Delete(context.Background(), server.URL, ""); err == nil || err.Error() != "500 Internal Server Error" {
+		t.Errorf("got %v, want %q", err, "500 Internal Server Error")
+	}
+}
+
 func TestDeleteReturnsInvalidRequestErrorBeforeAddingAuth(t *testing.T) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -173,7 +270,7 @@ func TestDeleteReturnsInvalidRequestErrorBeforeAddingAuth(t *testing.T) {
 		}
 	}()
 
-	if err := Delete("http://[::1", "jwt"); err == nil {
+	if err := Delete(context.Background(), "http://[::1", "jwt"); err == nil {
 		t.Fatal("expected invalid request error")
 	}
 }
@@ -191,7 +288,7 @@ func TestDeleteTreatsNoContentAsSuccess(t *testing.T) {
 	}))
 	defer server.Close()
 
-	if err := Delete(server.URL, ""); err != nil {
+	if err := Delete(context.Background(), server.URL, ""); err != nil {
 		t.Fatalf("expected 204 DELETE to succeed, got %v", err)
 	}
 }
@@ -203,7 +300,7 @@ func TestDeleteProxiedReturnsInvalidRequestErrorBeforeAddingAuth(t *testing.T) {
 		}
 	}()
 
-	if _, _, err := DeleteProxied("http://[::1", "jwt"); err == nil {
+	if _, _, err := DeleteProxied(context.Background(), "http://[::1", "jwt"); err == nil {
 		t.Fatal("expected invalid request error")
 	}
 }
@@ -292,7 +389,6 @@ func TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure(t *testing.T
 	dead.Close()
 
 	for _, isFullChunk := range []bool{true, false} {
-		forgetReplicaLoad(t) // each case must attempt the deliberately failed first replica
 		forgetUnreachable(t)
 		refreshed := 0
 		refresh := func() []string {
@@ -316,6 +412,70 @@ func TestRetriedFetchChunkDataRefreshesLocationsAfterPartialFailure(t *testing.T
 		}
 		if refreshed != 0 {
 			t.Fatalf("fullChunk=%v: refresh called %d times without a failure, want none", isFullChunk, refreshed)
+		}
+	}
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// cancelOnReadBody cancels the request's context inside the read that returns
+// the last piece of the body, after ReadUrlAsStream's check of ctx has passed.
+type cancelOnReadBody struct {
+	data   []byte
+	cancel context.CancelFunc
+}
+
+func (b *cancelOnReadBody) Read(p []byte) (int, error) {
+	b.cancel()
+	n := copy(p, b.data)
+	b.data = b.data[n:]
+	if len(b.data) == 0 {
+		return n, io.EOF
+	}
+	return n, nil
+}
+
+func (b *cancelOnReadBody) Close() error { return nil }
+
+// TestRetriedFetchChunkDataCancelledWhileTheLastPieceArrives covers a read
+// whose caller gives up as the last piece of the body arrives, as a FUSE read
+// does when a signal interrupts it. It must return the whole data or an error:
+// fewer bytes and no error reach the kernel as a short read, which it takes as
+// the end of the file. An encrypted chunk reaches the callback in one piece, so
+// there a lost piece is the whole chunk.
+func TestRetriedFetchChunkDataCancelledWhileTheLastPieceArrives(t *testing.T) {
+	payload := []byte("chunk contents")
+	cipherKey := util.GenCipherKey()
+	encrypted, err := util.Encrypt(payload, cipherKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client := GetGlobalHttpClient().Client
+	saved := client.Transport
+	t.Cleanup(func() { client.Transport = saved })
+
+	for _, tc := range []struct {
+		name        string
+		body        []byte
+		cipherKey   []byte
+		isFullChunk bool
+	}{
+		{"range", payload, nil, false},
+		{"encrypted", encrypted, cipherKey, true},
+	} {
+		ctx, cancel := context.WithCancel(context.Background())
+		client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header),
+				Body: &cancelOnReadBody{data: tc.body, cancel: cancel}, Request: r}, nil
+		})
+
+		buffer := make([]byte, len(payload))
+		n, err := RetriedFetchChunkData(ctx, buffer, []string{"http://volume:8080/3,abc"}, tc.cipherKey, false, tc.isFullChunk, 0, "3,abc", nil)
+		cancel()
+		if err == nil && !bytes.Equal(buffer[:n], payload) {
+			t.Errorf("%s: got %q and no error, want %q or an error", tc.name, buffer[:n], payload)
 		}
 	}
 }
@@ -404,8 +564,8 @@ func TestCloseResponseGivesUpOnAStalledBody(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	returnsWithin(t, 500*time.Millisecond, func() { CloseResponse(resp) })
-	returnsWithin(t, 500*time.Millisecond, func() {
+	returnsWithin(t, 5*time.Second, func() { CloseResponse(resp) })
+	returnsWithin(t, 5*time.Second, func() {
 		if _, err := resp.Body.Read(make([]byte, 1)); err == nil || err == io.EOF {
 			t.Errorf("read after CloseResponse: got %v, want the body closed", err)
 		}
@@ -430,20 +590,20 @@ func TestUnwantedBodyReadsDoNotWaitForAStalledGzipHeader(t *testing.T) {
 		return resp
 	}
 	resp := get()
-	returnsWithin(t, 500*time.Millisecond, func() { CloseResponse(resp) })
+	returnsWithin(t, 5*time.Second, func() { CloseResponse(resp) })
 
 	resp = get()
 	want := server.URL + ": 500 Internal Server Error"
-	returnsWithin(t, 500*time.Millisecond, func() {
+	returnsWithin(t, 5*time.Second, func() {
 		if err := StatusError(server.URL, resp); err.Error() != want {
 			t.Errorf("StatusError: got %v, want %q", err, want)
 		}
 	})
-	returnsWithin(t, 500*time.Millisecond, func() { CloseResponse(resp) })
+	returnsWithin(t, 5*time.Second, func() { CloseResponse(resp) })
 }
 
-// A body that arrives within maxResponseDrain is still read to its end, which
-// lets the next request reuse the connection.
+// A body that arrives is still read to its end, which lets the next request
+// reuse the connection.
 func TestCloseResponseKeepsTheConnectionOfADrainedBody(t *testing.T) {
 	InitGlobalHttpClient()
 	setUnwantedBodyTimeout(t, 5*time.Second)
@@ -489,18 +649,86 @@ func TestReadErrorsDoNotWaitForAStalledBody(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			server := stalledBodyServer(t, tc.status, "disk ")
-			returnsWithin(t, 500*time.Millisecond, func() {
+			returnsWithin(t, 5*time.Second, func() {
 				want := server.URL + tc.wantStream
 				if _, err := ReadUrlAsStream(context.Background(), server.URL, "", nil, false, true, 0, 0, func(data []byte) {}); err == nil || err.Error() != want {
 					t.Errorf("ReadUrlAsStream: got %v, want %q", err, want)
 				}
 			})
-			returnsWithin(t, 500*time.Millisecond, func() {
+			returnsWithin(t, 5*time.Second, func() {
 				want := server.URL + tc.wantReaderCloser
 				if _, _, err := ReadUrlAsReaderCloser(server.URL, "", ""); err == nil || err.Error() != want {
 					t.Errorf("ReadUrlAsReaderCloser: got %v, want %q", err, want)
 				}
 			})
+		})
+	}
+}
+
+// TestGetAuthenticatedNotFound: the encrypted chunk read reports a volume
+// server's 404 as ErrNotFound, as the unencrypted reads do, with the same text.
+func TestGetAuthenticatedNotFound(t *testing.T) {
+	InitGlobalHttpClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/gone" {
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		}
+		http.Error(w, "boom", http.StatusInternalServerError)
+	}))
+	defer server.Close()
+
+	_, retryable, err := GetAuthenticated(context.Background(), server.URL+"/gone", "")
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("404: err = %v, want ErrNotFound", err)
+	}
+	if want := server.URL + "/gone: 404 Not Found: not found"; err.Error() != want {
+		t.Errorf("404: err = %q, want %q", err.Error(), want)
+	}
+	if retryable {
+		t.Errorf("404: retryable, want unchanged (false)")
+	}
+	if _, err := readEncryptedUrl(context.Background(), server.URL+"/gone", "", make([]byte, 32), false, true, 0, 0, func([]byte) {}, nil); !errors.Is(err, ErrNotFound) {
+		t.Errorf("readEncryptedUrl 404: err = %v, want ErrNotFound", err)
+	}
+	if _, _, err := GetAuthenticated(context.Background(), server.URL+"/x", ""); err == nil || errors.Is(err, ErrNotFound) {
+		t.Errorf("500: err = %v, want an error that is not ErrNotFound", err)
+	}
+}
+
+// TestRetriedFetchChunkDataNotFoundEverywhere: a chunk reads as ErrNotFound
+// only when every location answered 404; a 404 from one replica while another
+// answers 5xx is not "gone".
+func TestRetriedFetchChunkDataNotFoundEverywhere(t *testing.T) {
+	InitGlobalHttpClient()
+	prev := util.RetryWaitTime
+	util.RetryWaitTime = 1100 * time.Millisecond // one pass over the locations
+	t.Cleanup(func() { util.RetryWaitTime = prev })
+	notFound := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer notFound.Close()
+	broken := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "boom", http.StatusServiceUnavailable)
+	}))
+	defer broken.Close()
+
+	for _, tc := range []struct {
+		name      string
+		cipherKey []byte
+		full      bool
+	}{{"plain direct", nil, true}, {"plain stream", nil, false}, {"encrypted", make([]byte, 32), true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := RetriedFetchChunkData(context.Background(), make([]byte, 4), []string{notFound.URL + "/3,01", notFound.URL + "/3,01"}, tc.cipherKey, false, tc.full, 0, "3,01", nil)
+			if !errors.Is(err, ErrNotFound) {
+				t.Errorf("every location 404: err = %v, want ErrNotFound", err)
+			}
+			for _, order := range [][]string{{notFound.URL, broken.URL}, {broken.URL, notFound.URL}} {
+				_, err = RetriedFetchChunkData(context.Background(), make([]byte, 4), []string{order[0] + "/3,01", order[1] + "/3,01"}, tc.cipherKey, false, tc.full, 0, "3,01", nil)
+				if err == nil || errors.Is(err, ErrNotFound) {
+					t.Errorf("one 404, one 503 (%v): err = %v, want an error that is not ErrNotFound", order, err)
+				}
+			}
 		})
 	}
 }

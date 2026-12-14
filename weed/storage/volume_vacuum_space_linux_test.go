@@ -60,7 +60,7 @@ func TestVacuumStableLiveDatasetHasBoundedAllocatedBlocks(t *testing.T) {
 					}
 				}
 				for id := uint64(17); id <= 32; id++ {
-					if _, err := v.deleteNeedle2(newEmptyNeedle(id)); err != nil {
+					if _, err := v.deleteNeedle2(newEmptyNeedle(id), false); err != nil {
 						t.Fatal(err)
 					}
 				}

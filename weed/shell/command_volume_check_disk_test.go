@@ -35,7 +35,7 @@ func TestLiveDivergenceClassifiesOneSidedVsTwoSided(t *testing.T) {
 		t.Fatalf("seed shared: %v", err)
 	}
 	vcd := &volumeCheckDisk{writer: &bytes.Buffer{}, now: time.Now()}
-	sOnly, tOnly := vcd.liveDivergence(src, tgt)
+	sOnly, tOnly := vcd.liveDivergence(src, tgt, 0, 0)
 	if sOnly != 1 || tOnly != 1 {
 		t.Fatalf("one-sided: got sOnly=%d tOnly=%d, want 1/1 (1001 only on src, 1002 only on tgt)", sOnly, tOnly)
 	}
@@ -52,9 +52,21 @@ func TestLiveDivergenceClassifiesOneSidedVsTwoSided(t *testing.T) {
 			t.Fatalf("seed: %v", err)
 		}
 	}
-	aOnly, bOnly := vcd.liveDivergence(full, subset) // full->subset
+	aOnly, bOnly := vcd.liveDivergence(full, subset, 0, 0) // full->subset
 	if aOnly != 2 || bOnly != 0 {
 		t.Fatalf("subset: full is superset; want aOnly=2 (2001,2002) bOnly=0, got %d/%d", aOnly, bOnly)
+	}
+
+	// the lagging replica recorded 2001 as the largest id its vacuums could
+	// have erased: 2002 is resurrected in place, only 2001 is left to judge.
+	aOnly, bOnly = vcd.liveDivergence(full, subset, 0, 2001)
+	if aOnly != 1 || bOnly != 0 {
+		t.Fatalf("subset with a vacuum record: want aOnly=1 (2001) bOnly=0, got %d/%d", aOnly, bOnly)
+	}
+	// the record of the replica that has the needles says nothing about them
+	aOnly, bOnly = vcd.liveDivergence(full, subset, 2001, 0)
+	if aOnly != 2 || bOnly != 0 {
+		t.Fatalf("subset with the other replica's record: want aOnly=2 bOnly=0, got %d/%d", aOnly, bOnly)
 	}
 
 	// tombstones must be excluded: a deleted-only difference is not divergence.
@@ -74,7 +86,7 @@ func TestLiveDivergenceClassifiesOneSidedVsTwoSided(t *testing.T) {
 	if err := delSrc.Set(types.NeedleId(3000), types.ToOffset(8), types.Size(-9)); err != nil {
 		t.Fatalf("tombstone: %v", err)
 	}
-	x, y := vcd.liveDivergence(delSrc, delTgt)
+	x, y := vcd.liveDivergence(delSrc, delTgt, 0, 0)
 	if x != 0 || y != 0 {
 		t.Fatalf("tombstone: deleted needle on src should not count; want src-only=0, tgt-only=0, got %d/%d", x, y)
 	}
@@ -253,7 +265,7 @@ func TestDoVolumeCheckDiskDoesNotResurrectAbsentNeedle(t *testing.T) {
 	// read, so this returns cleanly with no changes. On the pre-fix code the
 	// needle is queued and a source blob read is attempted, which has no server
 	// to reach and surfaces as an error (or a resurrection) instead.
-	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 0)
+	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 0, 0)
 	if err != nil {
 		t.Fatalf("doVolumeCheckDisk returned error: %v", err)
 	}
@@ -299,7 +311,7 @@ func TestDoVolumeCheckDiskResurrectSkipsVacuumedTarget(t *testing.T) {
 	}
 
 	// resurrectAbsent=false with revision 2: the caller found the target vacuumed.
-	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 2)
+	hasChanges, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 2, 0)
 	if err != nil {
 		t.Fatalf("doVolumeCheckDisk returned error: %v", err)
 	}
@@ -348,12 +360,65 @@ func TestDoVolumeCheckDiskResurrectQueuesProvenMissingWrite(t *testing.T) {
 		info:     &master_pb.VolumeInformationMessage{Id: 7},
 	}
 
-	_, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, true, 0)
+	_, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, true, 0, 0)
 	if err == nil {
 		t.Fatalf("expected blob read against unreachable source, got nil error (needle did not pass the guard?)")
 	}
 	if !bytes.Contains(buf.Bytes(), []byte("missed 1")) {
 		t.Fatalf("expected the absent needle to be counted as missed, got: %s", buf.String())
+	}
+}
+
+// TestDoVolumeCheckDiskResurrectsAboveVacuumedTargetRecord verifies that with
+// -resurrectMissingNeedles a vacuumed target that recorded the largest needle
+// id its vacuums could have erased gets back the absent needles with a larger
+// id, and only those: a needle up to that id may be a delete a vacuum erased.
+func TestDoVolumeCheckDiskResurrectsAboveVacuumedTargetRecord(t *testing.T) {
+	sourceDB, targetDB := needle_map.NewMemDb(), needle_map.NewMemDb()
+	defer sourceDB.Close()
+	defer targetDB.Close()
+
+	// the target's vacuums could have erased ids up to 1000
+	for i, key := range []types.NeedleId{900, 1000, 1001, 1500} {
+		if err := sourceDB.Set(key, types.ToOffset(int64(8+i*1024)), types.Size(123)); err != nil {
+			t.Fatalf("seed source: %v", err)
+		}
+	}
+
+	var buf bytes.Buffer
+	vcd := &volumeCheckDisk{
+		commandEnv: &CommandEnv{
+			option: &ShellOptions{
+				GrpcDialOption: grpc.WithTransportCredentials(insecure.NewCredentials()),
+			},
+		},
+		writer:                  &buf,
+		now:                     time.Now(),
+		applyChanges:            false,
+		nonRepairThreshold:      1,
+		resurrectMissingNeedles: true,
+	}
+
+	source := &VolumeReplica{
+		location: &location{"dc1", "r1", &master_pb.DataNodeInfo{Id: "127.0.0.1:1"}},
+		info:     &master_pb.VolumeInformationMessage{Id: 7},
+	}
+	target := &VolumeReplica{
+		location: &location{"dc1", "r2", &master_pb.DataNodeInfo{Id: "127.0.0.1:2"}},
+		info:     &master_pb.VolumeInformationMessage{Id: 7},
+	}
+
+	// resurrectAbsent=false with revision 2: the target was vacuumed, and
+	// recorded 1000 as the largest id it held then.
+	_, err := vcd.doVolumeCheckDisk(sourceDB, targetDB, source, target, false, 2, 1000)
+	if err == nil {
+		t.Fatalf("expected blob read against unreachable source, got nil error (no needle passed the guard?)")
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("missed 2 ")) {
+		t.Fatalf("expected the two needles above id 1000 to be counted as missed, got: %s", buf.String())
+	}
+	if !bytes.Contains(buf.Bytes(), []byte("not resurrecting 2 needle(s)")) || !bytes.Contains(buf.Bytes(), []byte("up to id 1000")) {
+		t.Fatalf("expected the two needles up to id 1000 to be skipped with the recorded id, got: %s", buf.String())
 	}
 }
 
@@ -367,6 +432,7 @@ type shouldSkipVolume struct {
 	b                 VolumeReplica
 	pulseTimeAtSecond int64
 	syncDeletions     bool
+	resurrect         bool
 	shouldSkipVolume  bool
 }
 
@@ -573,7 +639,7 @@ func TestShouldSkipVolume(t *testing.T) {
 		},
 		// Edge case: Both volumes modified AFTER pulse cutoff time
 		// When ModifiedAtSecond >= pulseTimeAtSecond for both volumes with same counts,
-		// the condition (a.info.FileCount != b.info.FileCount) is false, so we skip
+		// countsDiffer is false, so we skip
 		// without calling eqVolumeFileCount
 		{
 			name: "both volumes modified after pulse cutoff with same file counts should be skipped",
@@ -591,15 +657,153 @@ func TestShouldSkipVolume(t *testing.T) {
 			syncDeletions:     true,
 			shouldSkipVolume:  true, // Same counts = skip without calling eqVolumeFileCount
 		},
+		{
+			name: "replicas differing only in vacuum state should be skipped",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1000,
+				DeleteCount:      100,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        900,
+				DeleteCount:      0,
+				CompactRevision:  1,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			syncDeletions:     false,
+			shouldSkipVolume:  true,
+		},
+		{
+			name: "replicas at different revisions with equal live counts should be checked with syncDeletions enabled",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1000,
+				DeleteCount:      100,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        900,
+				DeleteCount:      0,
+				CompactRevision:  1,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			syncDeletions:     true,
+			shouldSkipVolume:  false,
+		},
+		{
+			name: "vacuumed replica with a different live count should not be skipped",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1000,
+				DeleteCount:      100,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        899,
+				DeleteCount:      0,
+				CompactRevision:  1,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			syncDeletions:     false,
+			shouldSkipVolume:  false,
+		},
+		{
+			name: "missed write and missed delete at the same revision should not be skipped",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1001,
+				DeleteCount:      101,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1000,
+				DeleteCount:      100,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			syncDeletions:     true,
+			shouldSkipVolume:  false,
+		},
+		{
+			name: "missed write and missed delete at the same revision should not be skipped without syncDeletions",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        2,
+				DeleteCount:      1,
+				CompactRevision:  3,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1,
+				DeleteCount:      0,
+				CompactRevision:  3,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			syncDeletions:     false,
+			shouldSkipVolume:  false,
+		},
+		{
+			name: "vacuumed replica that missed a write and a delete should be checked with syncDeletions enabled",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        3,
+				DeleteCount:      2,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1,
+				DeleteCount:      0,
+				CompactRevision:  1,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			syncDeletions:     true,
+			shouldSkipVolume:  false,
+		},
+		{
+			name: "never-vacuumed replica should be checked when resurrection is enabled",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1000,
+				DeleteCount:      100,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        900,
+				DeleteCount:      0,
+				CompactRevision:  1,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			resurrect:         true,
+			shouldSkipVolume:  false,
+		},
+		{
+			name: "vacuumed replicas at different revisions should not be skipped when resurrection is enabled: one may have recorded its vacuums",
+			a: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        1000,
+				DeleteCount:      100,
+				CompactRevision:  1,
+				ModifiedAtSecond: 1696583300},
+			},
+			b: VolumeReplica{nil, &master_pb.VolumeInformationMessage{
+				FileCount:        900,
+				DeleteCount:      0,
+				CompactRevision:  2,
+				ModifiedAtSecond: 1696583300},
+			},
+			pulseTimeAtSecond: 1696583400,
+			resurrect:         true,
+			shouldSkipVolume:  false,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			var buf bytes.Buffer
 			vcd := &volumeCheckDisk{
-				writer:        &buf,
-				now:           time.Unix(tt.pulseTimeAtSecond, 0),
-				verbose:       false, // reduce noise in tests
-				syncDeletions: tt.syncDeletions,
+				writer:                  &buf,
+				now:                     time.Unix(tt.pulseTimeAtSecond, 0),
+				verbose:                 false, // reduce noise in tests
+				syncDeletions:           tt.syncDeletions,
+				resurrectMissingNeedles: tt.resurrect,
 			}
 			result, err := vcd.shouldSkipVolume(&tt.a, &tt.b)
 			if err != nil {

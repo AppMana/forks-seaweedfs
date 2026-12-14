@@ -52,7 +52,7 @@ func newSourceWithDeletes(t *testing.T, kind storage.NeedleMapKind, vid needle.V
 	}
 	for i := 1; i <= deletes; i++ {
 		n := &needle.Needle{Id: types.NeedleId(i), Cookie: 7}
-		if _, err := store.DeleteVolumeNeedle(vid, n); err != nil {
+		if _, err := store.DeleteVolumeNeedle(vid, n, false); err != nil {
 			t.Fatalf("delete needle %d: %v", i, err)
 		}
 	}

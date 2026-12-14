@@ -11,6 +11,7 @@ import (
 	"path"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/table"
@@ -110,44 +111,26 @@ func (s *Server) handleListTables(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, result)
 }
 
-// tablePathOccupied reports whether a filer entry already exists at the catalog
-// name path. A leftover directory there (e.g. data kept when another table was
-// renamed to this name) means a table created at the default location would
-// overwrite it, so the caller routes the new table to a unique location. A
-// lookup failure other than not-found is returned so the caller can fail the
-// create rather than fall back to the default path on a transient filer error.
-func (s *Server) tablePathOccupied(ctx context.Context, bucketName, tablePath string) (bool, error) {
-	full := path.Join(s3tables.TablesPath, bucketName, tablePath)
-	dir, name := path.Split(full)
-	dir = strings.TrimSuffix(dir, "/")
-	occupied := false
-	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		_, err := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		})
-		if errors.Is(err, filer_pb.ErrNotFound) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		occupied = true
-		return nil
-	})
-	return occupied, err
-}
-
-// authorizeCreateTable checks the caller may create the table, for the create
-// paths that write to the bucket before the catalog registers it.
-func (s *Server) authorizeCreateTable(ctx context.Context, bucketARN string, namespace []string, tableName, identityName string) error {
+// authorizeCreateTable checks the caller may create the table at location, for
+// the create paths that touch the bucket before the catalog registers it.
+func (s *Server) authorizeCreateTable(ctx context.Context, bucketARN string, namespace []string, tableName, identityName, location string) error {
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return s.tablesManager.AuthorizeCreateTable(ctx, s3tables.NewManagerClient(client), &s3tables.CreateTableRequest{
-			TableBucketARN: bucketARN,
-			Namespace:      namespace,
-			Name:           tableName,
+			TableBucketARN:   bucketARN,
+			Namespace:        namespace,
+			Name:             tableName,
+			MetadataLocation: location,
 		}, identityName)
 	})
+}
+
+// placeNewEntry is the catalog-assigned location of a new table or view; a
+// variable so tests can make two creates collide.
+var placeNewEntry = func(bucketName, entryPath string) string {
+	if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
+		return fmt.Sprintf("%s/%s", warehouse, entryPath)
+	}
+	return fmt.Sprintf("s3://%s/%s", bucketName, entryPath)
 }
 
 // handleCreateTable creates a new table.
@@ -175,48 +158,131 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bucketName := getBucketFromPrefix(r)
-	bucketARN := buildTableBucketARN(bucketName)
 
 	// Extract identity from context
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
+	plan, reqErr := s.planCreateTable(r.Context(), bucketName, namespace, req, identityName)
+	if reqErr != nil {
+		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+		return
+	}
+	tableName := req.Name
+
+	// Stage-create persists metadata in the internal staged area and skips S3Tables registration.
+	if req.StageCreate {
+		stagedTablePath := stageCreateStagedTablePath(namespace, tableName, plan.tableUUID)
+		// The staged path carries the table UUID, so the name cannot already be
+		// taken; exclusive keeps it that way if it ever is.
+		if err := s.saveMetadataFile(r.Context(), plan.metadataBucket, stagedTablePath, plan.metadataFileName, plan.metadataBytes, true); err != nil {
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save staged metadata file: "+err.Error())
+			return
+		}
+		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", plan.metadataBucket, stagedTablePath, plan.metadataFileName)
+		// The staged table is not registered yet, so there is nothing to
+		// authorize an update against; the create gate above is the write
+		// authority for the prefix the staged table will occupy.
+		config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool { return true })
+		// The marker is how the commit finds the location handed out here, and
+		// holds that location for as long as the credentials can write it.
+		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, plan.tableUUID, plan.location, stagedMetadataLocation, vendedUntil(config)); markerErr != nil {
+			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
+			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save stage-create marker")
+			return
+		}
+		if reqErr := s.checkFreshLocation(r.Context(), bucketName, namespace, tableName, plan.metadataPath, plan.location, plan.tableUUID.String(), true); reqErr != nil {
+			if err := s.deleteStageCreate(r.Context(), bucketName, namespace, tableName, plan.tableUUID); err != nil {
+				glog.V(1).Infof("Iceberg: failed to remove stage-create for %s.%s: %v", flattenNamespacePath(namespace), tableName, err)
+			}
+			writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+			return
+		}
+		result := LoadTableResult{
+			MetadataLocation:   plan.metadataLocation,
+			Metadata:           plan.metadata,
+			Config:             config,
+			StorageCredentials: storageCredentials,
+		}
+		writeLoadResult(w, http.StatusOK, result)
+		return
+	}
+	if reqErr := s.registerCreateTable(r.Context(), plan, identityName); reqErr != nil {
+		writeError(w, reqErr.status, reqErr.errType, reqErr.message)
+		return
+	}
+
+	config, storageCredentials := s.buildFileIOConfig(r, plan.location, func() bool {
+		return s.mayUpdateTable(r, bucketName, namespace, req.Name)
+	})
+	result := LoadTableResult{
+		MetadataLocation:   plan.metadataLocation,
+		Metadata:           plan.metadata,
+		Config:             config,
+		StorageCredentials: storageCredentials,
+	}
+	writeLoadResult(w, http.StatusOK, result)
+}
+
+// CreateTable creates and registers a table the way a create request without
+// stage-create does, for a caller inside the cluster rather than an HTTP
+// client. It returns the table's metadata location and metadata.
+func (s *Server) CreateTable(ctx context.Context, bucketName string, namespace []string, req CreateTableRequest, identityName string) (string, table.Metadata, error) {
+	if err := validateCreateTableRequest(req); err != nil {
+		return "", nil, err
+	}
+	if req.StageCreate {
+		return "", nil, errors.New("stage-create needs a commit to register the table")
+	}
+	plan, reqErr := s.planCreateTable(ctx, bucketName, namespace, req, identityName)
+	if reqErr != nil {
+		return "", nil, reqErr
+	}
+	if reqErr := s.registerCreateTable(ctx, plan, identityName); reqErr != nil {
+		return "", nil, reqErr
+	}
+	return plan.metadataLocation, plan.metadata, nil
+}
+
+// createTablePlan is a create the catalog has authorized and built the
+// metadata for, ready to stage or register.
+type createTablePlan struct {
+	bucketName       string
+	bucketARN        string
+	namespace        []string
+	tableName        string
+	tableUUID        uuid.UUID
+	tablePath        string
+	location         string
+	clientLocation   string
+	metadata         table.Metadata
+	metadataBytes    []byte
+	metadataFileName string
+	metadataLocation string
+	metadataBucket   string
+	metadataPath     string
+}
+
+// planCreateTable checks a create of req.Name in namespace and builds the
+// table's first metadata, writing nothing.
+func (s *Server) planCreateTable(ctx context.Context, bucketName string, namespace []string, req CreateTableRequest, identityName string) (*createTablePlan, *icebergRequestError) {
+	bucketARN := buildTableBucketARN(bucketName)
+
 	// Generate UUID for the new table
 	tableUUID := uuid.New()
-	tablePath := path.Join(flattenNamespacePath(namespace), req.Name)
-	location := strings.TrimSuffix(req.Location, "/")
-	if location == "" {
-		// If a leftover directory already occupies the default location (data
-		// kept when another table was renamed to this name), route this table
-		// to a unique location so it cannot overwrite that table's files.
-		occupied, err := s.tablePathOccupied(r.Context(), bucketName, tablePath)
+	// A location the server picks is unique to the table, so its files never
+	// sit under a name a rename can hand to another table.
+	tablePath := path.Join(flattenNamespacePath(namespace), req.Name+"-"+tableUUID.String())
+	location := placeNewEntry(bucketName, tablePath)
+	clientLocation := strings.TrimSuffix(strings.TrimSpace(req.Location), "/")
+	if clientLocation != "" {
+		_, clientPath, err := parseS3Location(clientLocation)
 		if err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to check table location: "+err.Error())
-			return
+			return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", "Invalid table location: " + err.Error()}
 		}
-		if occupied {
-			tablePath = path.Join(flattenNamespacePath(namespace), req.Name+"-"+tableUUID.String())
-		}
-		if req.Properties != nil {
-			if warehouse := strings.TrimSuffix(req.Properties["warehouse"], "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, tablePath)
-			}
-		}
-		if location == "" {
-			if warehouse := strings.TrimSuffix(os.Getenv("ICEBERG_WAREHOUSE"), "/"); warehouse != "" {
-				location = fmt.Sprintf("%s/%s", warehouse, tablePath)
-			}
-		}
-		if location == "" {
-			location = fmt.Sprintf("s3://%s/%s", bucketName, tablePath)
-		}
-	} else {
-		parsedBucket, parsedPath, err := parseS3Location(location)
-		if err != nil {
-			writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid table location: "+err.Error())
-			return
-		}
-		if parsedPath == "" {
-			location = fmt.Sprintf("s3://%s/%s", parsedBucket, tablePath)
+		if clientPath == "" {
+			clientLocation = ""
+		} else {
+			location = clientLocation
 		}
 	}
 
@@ -228,18 +294,15 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 		// spec or order that does not resolve against its schema is the
 		// client's error, not a server fault.
 		if errors.Is(err, table.ErrInvalidMetadata) || errors.Is(err, table.ErrInvalidSortSourceID) {
-			writeError(w, http.StatusBadRequest, "BadRequestException", err.Error())
-			return
+			return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
 		}
-		writeManagerError(w, err)
-		return
+		return nil, managerRequestError(err)
 	}
 
 	// Serialize metadata to JSON
 	metadataBytes, err := json.Marshal(metadata)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to serialize metadata: "+err.Error())
-		return
+		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to serialize metadata: " + err.Error()}
 	}
 	// Backfill Iceberg spec-required fields that iceberg-go v0.5.0 omits when
 	// empty (e.g. current-snapshot-id), so the persisted v*.metadata.json is
@@ -251,28 +314,26 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	metadataLocation := fmt.Sprintf("%s/metadata/%s", location, metadataFileName)
 	metadataBucket, metadataPath, err := parseS3Location(location)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Invalid table location: "+err.Error())
-		return
+		return nil, &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Invalid table location: " + err.Error()}
 	}
 
 	// location/name are client-supplied; confine the metadata write to the
 	// authorized catalog bucket and reject traversal segments so path.Join in
 	// saveMetadataFile cannot escape into another bucket.
 	if metadataBucket != bucketName {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "table location must be within bucket "+bucketName)
-		return
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", "table location must be within bucket " + bucketName}
 	}
 	if !isValidTablePath(metadataPath) {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "invalid table location path")
-		return
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", "invalid table location path"}
 	}
 
 	// Authoritative existence check: ask the catalog whether a table is registered
-	// at this name. If it is, short-circuit with the existing table (idempotent
-	// CreateTable). Any leftover objects at the target path from a previous
-	// lifecycle of the same name are purged by handleDropTable on the way out —
-	// we deliberately do not clean storage here to keep CreateTable free of
-	// destructive side effects. See issue #9074.
+	// at this name. If it is, refuse with 409 as the Iceberg REST spec requires;
+	// clients that want create-if-not-exists catch the 409 and load the table.
+	// Any leftover objects at the target path from a previous lifecycle of the
+	// same name are purged by handleDropTable on the way out — we deliberately do
+	// not clean storage here to keep CreateTable free of destructive side
+	// effects. See issue #9074.
 	existsReq := &s3tables.GetTableRequest{
 		TableBucketARN: bucketARN,
 		Namespace:      namespace,
@@ -281,74 +342,82 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 	var existsResp s3tables.GetTableResponse
 	existsErr := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "GetTable", existsReq, &existsResp, identityName)
+		return s.tablesManager.Execute(ctx, mgrClient, "GetTable", existsReq, &existsResp, identityName)
 	})
 	if existsErr == nil {
-		// Table already registered. Return the existing definition so CTAS/IF NOT
-		// EXISTS flows see a stable response instead of a 409.
-		result, buildErr := s.buildLoadTableResult(r, existsResp, bucketName, namespace, tableName)
-		if buildErr != nil {
-			glog.Errorf("Iceberg: CreateTable load existing %s: %v", tableName, buildErr)
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to build table metadata")
-			return
-		}
-		writeLoadResult(w, http.StatusOK, result)
-		return
+		return nil, tableAlreadyExists(namespace, tableName)
 	}
 	if !isNoSuchTableError(existsErr) {
 		glog.V(1).Infof("Iceberg: CreateTable existence check failed for %s.%s: %v", flattenNamespacePath(namespace), tableName, existsErr)
-		writeManagerError(w, existsErr)
-		return
+		return nil, managerRequestError(existsErr)
 	}
 
 	// Both branches below write into the table bucket, and stage-create never
 	// reaches the registration that carries the authorization, so the caller has
 	// to pass the CreateTable gate here.
-	if authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, tableName, identityName); authErr != nil {
-		writeManagerError(w, authErr)
-		return
+	if authErr := s.authorizeCreateTable(ctx, bucketARN, namespace, tableName, identityName, metadataLocation); authErr != nil {
+		return nil, managerRequestError(authErr)
 	}
+	// Registration confines the location to the table's namespace, but both
+	// branches write, and stage-create vends credentials, before it runs.
+	if err := s3tables.ValidateMetadataLocation(metadataLocation, bucketName, flattenNamespacePath(namespace)); err != nil {
+		return nil, &icebergRequestError{http.StatusBadRequest, "BadRequestException", err.Error()}
+	}
+	if clientLocation != "" {
+		if reqErr := s.checkFreshLocation(ctx, bucketName, namespace, tableName, metadataPath, location, "", true); reqErr != nil {
+			return nil, reqErr
+		}
+	}
+	return &createTablePlan{
+		bucketName:       bucketName,
+		bucketARN:        bucketARN,
+		namespace:        namespace,
+		tableName:        tableName,
+		tableUUID:        tableUUID,
+		tablePath:        tablePath,
+		location:         location,
+		clientLocation:   clientLocation,
+		metadata:         metadata,
+		metadataBytes:    metadataBytes,
+		metadataFileName: metadataFileName,
+		metadataLocation: metadataLocation,
+		metadataBucket:   metadataBucket,
+		metadataPath:     metadataPath,
+	}, nil
+}
 
-	// Stage-create persists metadata in the internal staged area and skips S3Tables registration.
-	if req.StageCreate {
-		stagedTablePath := stageCreateStagedTablePath(namespace, tableName, tableUUID)
-		if err := s.saveMetadataFile(r.Context(), metadataBucket, stagedTablePath, metadataFileName, metadataBytes, false); err != nil {
-			writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save staged metadata file: "+err.Error())
-			return
-		}
-		stagedMetadataLocation := fmt.Sprintf("s3://%s/%s/metadata/%s", metadataBucket, stagedTablePath, metadataFileName)
-		if markerErr := s.writeStageCreateMarker(r.Context(), bucketName, namespace, tableName, tableUUID, location, stagedMetadataLocation); markerErr != nil {
-			glog.V(1).Infof("Iceberg: failed to persist stage-create marker for %s.%s: %v", flattenNamespacePath(namespace), tableName, markerErr)
-		}
-		// The staged table is not registered yet, so there is nothing to
-		// authorize an update against; the create gate above is the write
-		// authority for the prefix the staged table will occupy.
-		config, storageCredentials := s.buildFileIOConfig(r, location, func() bool { return true })
-		result := LoadTableResult{
-			MetadataLocation:   metadataLocation,
-			Metadata:           metadata,
-			Config:             config,
-			StorageCredentials: storageCredentials,
-		}
-		writeLoadResult(w, http.StatusOK, result)
-		return
+// registerCreateTable writes plan's metadata file and registers the table in
+// the catalog, recording in plan where the file landed.
+func (s *Server) registerCreateTable(ctx context.Context, plan *createTablePlan, identityName string) *icebergRequestError {
+	bucketName, namespace, tableName := plan.bucketName, plan.namespace, plan.tableName
+	metadataBucket, metadataPath, location := plan.metadataBucket, plan.metadataPath, plan.location
+	// The location may already hold a v1.metadata.json: a table created there
+	// earlier and since dropped, an unregistered file, or a request racing this
+	// one for the same name. Writing it exclusively keeps this request from
+	// replacing that file, and from deleting it below if registration fails.
+	metadataFileName, metadataLocation, stageToken, err := s.stageOwnedMetadata(ctx, metadataBucket, metadataPath, location, plan.metadataFileName, plan.metadataBytes)
+	if err != nil {
+		return &icebergRequestError{http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: " + err.Error()}
 	}
-	if err := s.saveMetadataFile(r.Context(), metadataBucket, metadataPath, metadataFileName, metadataBytes, false); err != nil {
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to save metadata file: "+err.Error())
-		return
+	plan.metadataFileName, plan.metadataLocation = metadataFileName, metadataLocation
+	if plan.clientLocation != "" {
+		if reqErr := s.checkFreshLocation(ctx, bucketName, namespace, tableName, metadataPath, location, "", false); reqErr != nil {
+			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
+			return reqErr
+		}
 	}
 
 	// Use S3 Tables manager to create table
 	createReq := &s3tables.CreateTableRequest{
-		TableBucketARN: bucketARN,
+		TableBucketARN: plan.bucketARN,
 		Namespace:      namespace,
 		Name:           tableName,
 		Format:         "ICEBERG",
 		Metadata: &s3tables.TableMetadata{
 			Iceberg: &s3tables.IcebergMetadata{
-				TableUUID: tableUUID.String(),
+				TableUUID: plan.tableUUID.String(),
 			},
-			FullMetadata: metadataBytes,
+			FullMetadata: plan.metadataBytes,
 		},
 		MetadataLocation: metadataLocation,
 		MetadataVersion:  1,
@@ -357,83 +426,40 @@ func (s *Server) handleCreateTable(w http.ResponseWriter, r *http.Request) {
 
 	err = s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "CreateTable", createReq, &createResp, identityName)
+		return s.tablesManager.Execute(s3tables.WithCatalogAssignedLocation(ctx), mgrClient, "CreateTable", createReq, &createResp, identityName)
 	})
-
+	if err == nil && createResp.MetadataLocation != metadataLocation {
+		// Another create registered the name first.
+		err = &s3tables.S3TablesError{Type: s3tables.ErrCodeTableAlreadyExists, Message: fmt.Sprintf("table %s already exists", tableName)}
+	}
 	if err != nil {
-		var tableErr *s3tables.S3TablesError
-		if errors.As(err, &tableErr) && tableErr.Type == s3tables.ErrCodeTableAlreadyExists {
-			getReq := &s3tables.GetTableRequest{
-				TableBucketARN: bucketARN,
-				Namespace:      namespace,
-				Name:           tableName,
-			}
-			var getResp s3tables.GetTableResponse
-			getErr := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				mgrClient := s3tables.NewManagerClient(client)
-				return s.tablesManager.Execute(r.Context(), mgrClient, "GetTable", getReq, &getResp, identityName)
-			})
-			if getErr != nil {
-				writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
-				return
-			}
-			result, buildErr := s.buildLoadTableResult(r, getResp, bucketName, namespace, tableName)
-			if buildErr != nil {
-				glog.Errorf("Iceberg: CreateTable load existing %s: %v", tableName, buildErr)
-				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to build table metadata")
-				return
-			}
-			writeLoadResult(w, http.StatusOK, result)
-			return
+		// The file is named by this request alone, so it can go once the
+		// catalog refused the registration before a record naming it became
+		// visible. After a failure that may have left one (a conflict on a
+		// record already published, transport, 5xx) it stays: the record,
+		// under this name or one it was renamed to, could point at it, and
+		// removing it would leave the table unreadable.
+		if registrationRefused(err) {
+			s.discardStagedMetadata(ctx, metadataBucket, metadataPath, metadataFileName, metadataLocation, stageToken)
 		}
-		if strings.Contains(err.Error(), "already exists") {
-			getReq := &s3tables.GetTableRequest{
-				TableBucketARN: bucketARN,
-				Namespace:      namespace,
-				Name:           tableName,
+		if isS3TablesAlreadyExists(err) {
+			if strings.HasSuffix(metadataPath, plan.tablePath) {
+				// The name went to another table before this request wrote a
+				// record, so nothing names the directory the server picked.
+				if cleanupErr := s.cleanupStaleTableLocation(ctx, metadataBucket, metadataPath, nil); cleanupErr != nil {
+					glog.V(1).Infof("Iceberg: CreateTable cleanup %s: %v", metadataPath, cleanupErr)
+				}
 			}
-			var getResp s3tables.GetTableResponse
-			getErr := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				mgrClient := s3tables.NewManagerClient(client)
-				return s.tablesManager.Execute(r.Context(), mgrClient, "GetTable", getReq, &getResp, identityName)
-			})
-			if getErr != nil {
-				writeError(w, http.StatusConflict, "AlreadyExistsException", err.Error())
-				return
-			}
-			result, buildErr := s.buildLoadTableResult(r, getResp, bucketName, namespace, tableName)
-			if buildErr != nil {
-				glog.Errorf("Iceberg: CreateTable load existing %s: %v", tableName, buildErr)
-				writeError(w, http.StatusInternalServerError, "InternalServerError", "Failed to build table metadata")
-				return
-			}
-			writeLoadResult(w, http.StatusOK, result)
-			return
+			return tableAlreadyExists(namespace, tableName)
 		}
 		glog.V(1).Infof("Iceberg: CreateTable error: %v", err)
-		writeManagerError(w, err)
-		return
+		return managerRequestError(err)
 	}
 
-	// Use returned location if available, otherwise fallback to local one
-	finalLocation := createResp.MetadataLocation
-	if finalLocation == "" {
-		finalLocation = metadataLocation
-	}
-	if markerErr := s.deleteStageCreateMarkers(r.Context(), bucketName, namespace, tableName); markerErr != nil {
+	if markerErr := s.deleteStageCreateMarkers(ctx, bucketName, namespace, tableName, location); markerErr != nil {
 		glog.V(1).Infof("Iceberg: failed to cleanup stage-create markers for %s.%s after create: %v", flattenNamespacePath(namespace), tableName, markerErr)
 	}
-
-	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
-		return s.mayUpdateTable(r, bucketName, namespace, req.Name)
-	})
-	result := LoadTableResult{
-		MetadataLocation:   finalLocation,
-		Metadata:           metadata,
-		Config:             config,
-		StorageCredentials: storageCredentials,
-	}
-	writeLoadResult(w, http.StatusOK, result)
+	return nil
 }
 
 // handleRegisterTable registers an existing metadata.json under a new catalog
@@ -464,28 +490,25 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 	bucketARN := buildTableBucketARN(bucketName)
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
-	// Read the existing metadata object before registering, so a bad location
-	// is rejected (400) without leaving a dangling catalog entry.
-	metadataBucket, tablePath, err := parseS3Location(tableLocationFromMetadataLocation(req.MetadataLocation))
-	if err != nil {
+	// The location is checked without reading anything (in the bucket, no
+	// traversal, a file directly in a table's metadata directory), then the
+	// caller's right to create the table and the location's owner, and only
+	// then is anything read: the file read (and, in a mounted bucket, fetched)
+	// on a caller's word would otherwise tell a caller without rights whether a
+	// file exists and is metadata.
+	if _, err := metadataLocationPath(bucketName, req.MetadataLocation); err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Invalid metadata-location: "+err.Error())
 		return
 	}
-	// metadata-location is client-supplied; confine the read to the authorized
-	// catalog bucket and reject traversal segments so path.Join in
-	// loadMetadataFile cannot escape into another bucket.
-	if metadataBucket != bucketName {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "metadata-location must be within bucket "+bucketName)
+	if authErr := s.authorizeCreateTable(r.Context(), bucketARN, namespace, req.Name, identityName, req.MetadataLocation); authErr != nil {
+		writeManagerError(w, authErr)
 		return
 	}
-	if !isValidTablePath(tablePath) {
-		writeError(w, http.StatusBadRequest, "BadRequestException", "invalid metadata-location path")
-		return
-	}
-	metadataFileName := path.Base(req.MetadataLocation)
+
 	// A table migrated in has its metadata uploaded through the S3 gateway,
-	// which stores it in chunks rather than inline, so follow the chunks.
-	metadataBytes, err := s.loadTableMetadataBlob(r.Context(), metadataBucket, tablePath, metadataFileName)
+	// which stores it in chunks rather than inline; in a remote-mounted bucket
+	// it may be held only remotely. metadataAtLocation reads both.
+	metadataBytes, err := s.metadataAtLocation(r.Context(), bucketName, req.MetadataLocation)
 	if err != nil {
 		glog.V(1).Infof("Iceberg: RegisterTable load metadata at %s: %v", req.MetadataLocation, err)
 		writeError(w, http.StatusBadRequest, "BadRequestException", "Cannot read metadata at "+req.MetadataLocation)
@@ -494,6 +517,12 @@ func (s *Server) handleRegisterTable(w http.ResponseWriter, r *http.Request) {
 	registered, err := table.ParseMetadataBytes(metadataBytes)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "BadRequestException", fmt.Sprintf("Invalid metadata at %s: %v", req.MetadataLocation, err))
+		return
+	}
+	// the metadata describes the table at this location, not another one: a
+	// file copied from another table names that table's files
+	if want := tableLocationFromMetadataLocation(req.MetadataLocation); strings.TrimSuffix(registered.Location(), "/") != strings.TrimSuffix(want, "/") {
+		writeError(w, http.StatusBadRequest, "BadRequestException", fmt.Sprintf("the metadata's location %s is not %s", registered.Location(), want))
 		return
 	}
 
@@ -561,23 +590,11 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	}
 
 	bucketName := getBucketFromPrefix(r)
-	bucketARN := buildTableBucketARN(bucketName)
 
 	// Extract identity from context
 	identityName := s3_constants.GetIdentityNameFromContext(r)
 
-	getReq := &s3tables.GetTableRequest{
-		TableBucketARN: bucketARN,
-		Namespace:      namespace,
-		Name:           tableName,
-	}
-	var getResp s3tables.GetTableResponse
-
-	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-		mgrClient := s3tables.NewManagerClient(client)
-		return s.tablesManager.Execute(r.Context(), mgrClient, "GetTable", getReq, &getResp, identityName)
-	})
-
+	getResp, err := s.getTable(r.Context(), bucketName, namespace, tableName, identityName)
 	if err != nil {
 
 		if strings.Contains(err.Error(), "not found") {
@@ -603,11 +620,58 @@ func (s *Server) handleLoadTable(w http.ResponseWriter, r *http.Request) {
 	writeLoadResult(w, http.StatusOK, result)
 }
 
-func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) (LoadTableResult, error) {
-	location := tableLocationFromMetadataLocation(getResp.MetadataLocation)
-	if location == "" {
-		location = fmt.Sprintf("s3://%s/%s", bucketName, path.Join(flattenNamespacePath(namespace), tableName))
+// LoadTable returns the metadata location and current metadata of a table,
+// as a load request does, for a caller inside the cluster.
+func (s *Server) LoadTable(ctx context.Context, bucketName string, namespace []string, tableName, identityName string) (string, table.Metadata, error) {
+	getResp, err := s.getTable(ctx, bucketName, namespace, tableName, identityName)
+	if err != nil {
+		return "", nil, err
 	}
+	metadata, _, err := s.loadTableMetadata(ctx, getResp, bucketName, namespace, tableName)
+	if err != nil {
+		return "", nil, err
+	}
+	return getResp.MetadataLocation, metadata, nil
+}
+
+func (s *Server) getTable(ctx context.Context, bucketName string, namespace []string, tableName, identityName string) (s3tables.GetTableResponse, error) {
+	getReq := &s3tables.GetTableRequest{
+		TableBucketARN: buildTableBucketARN(bucketName),
+		Namespace:      namespace,
+		Name:           tableName,
+	}
+	var getResp s3tables.GetTableResponse
+	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		mgrClient := s3tables.NewManagerClient(client)
+		return s.tablesManager.Execute(ctx, mgrClient, "GetTable", getReq, &getResp, identityName)
+	})
+	return getResp, err
+}
+
+func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) (LoadTableResult, error) {
+	location := tableLocation(getResp, bucketName, namespace, tableName)
+	metadata, cached, err := s.loadTableMetadata(r.Context(), getResp, bucketName, namespace, tableName)
+	if err != nil {
+		return LoadTableResult{}, err
+	}
+
+	catalogOnly := s3tables.IsCatalogOnlyFormat(getResp.Format)
+	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
+		return !catalogOnly && s.mayUpdateTable(r, bucketName, namespace, tableName)
+	})
+	return LoadTableResult{
+		MetadataLocation:   getResp.MetadataLocation,
+		Metadata:           metadata,
+		Config:             config,
+		StorageCredentials: storageCredentials,
+		cached:             cached,
+	}, nil
+}
+
+// loadTableMetadata is the current metadata of the table GetTable answered
+// with, parsed once per version.
+func (s *Server) loadTableMetadata(ctx context.Context, getResp s3tables.GetTableResponse, bucketName string, namespace []string, tableName string) (table.Metadata, *cachedMetadata, error) {
+	location := tableLocation(getResp, bucketName, namespace, tableName)
 	tableUUID := uuid.Nil
 	if getResp.Metadata != nil && getResp.Metadata.Iceberg != nil && getResp.Metadata.Iceberg.TableUUID != "" {
 		if parsed, err := uuid.Parse(getResp.Metadata.Iceberg.TableUUID); err == nil {
@@ -617,20 +681,20 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 	// Use Nil UUID if not found in storage (legacy table)
 	// Stability is guaranteed by not generating random UUIDs on read
 
-	metadataBytes, err := s.currentMetadataBytes(r.Context(), getResp, bucketName)
+	metadataBytes, err := s.currentMetadataBytes(ctx, getResp, bucketName)
 	if err != nil {
-		return LoadTableResult{}, fmt.Errorf("load metadata for %s: %w", tableName, err)
+		return nil, nil, fmt.Errorf("load metadata for %s: %w", tableName, err)
 	}
 	var metadata table.Metadata
+	var cached *cachedMetadata
 	if len(metadataBytes) > 0 {
-		metadata, err = table.ParseMetadataBytes(metadataBytes)
+		// metadata that does not parse fails the load: an empty table in its
+		// place reads as no rows, and a writer could commit over it
+		cached, err = tableMetadataCache.parse(bucketName, getResp.MetadataLocation, metadataBytes)
 		if err != nil {
-			glog.Warningf("Iceberg: Failed to parse persisted metadata for %s: %v", tableName, err)
-			// Attempt to reconstruct from IcebergMetadata if available, otherwise synthetic
-			// TODO: Extract schema/spec from getResp.Metadata.Iceberg if FullMetadata fails but partial info exists?
-			// For now, fallback to empty metadata
-			metadata, err = newTableMetadata(tableUUID, location, nil, nil, nil, nil)
+			return nil, nil, fmt.Errorf("read metadata of %s at %s: %w", tableName, getResp.MetadataLocation, err)
 		}
+		metadata = cached.parsed
 	} else {
 		// No full metadata, create synthetic
 		// TODO: If we had stored schema in IcebergMetadata, we would pass it here
@@ -639,18 +703,9 @@ func (s *Server) buildLoadTableResult(r *http.Request, getResp s3tables.GetTable
 	// A nil metadata would serialize as "metadata":null under HTTP 200, which no
 	// Iceberg client can parse. Fail the request instead.
 	if err != nil {
-		return LoadTableResult{}, fmt.Errorf("build metadata for %s: %w", tableName, err)
+		return nil, nil, fmt.Errorf("build metadata for %s: %w", tableName, err)
 	}
-
-	config, storageCredentials := s.buildFileIOConfig(r, location, func() bool {
-		return s.mayUpdateTable(r, bucketName, namespace, tableName)
-	})
-	return LoadTableResult{
-		MetadataLocation:   getResp.MetadataLocation,
-		Metadata:           metadata,
-		Config:             config,
-		StorageCredentials: storageCredentials,
-	}, nil
+	return metadata, cached, nil
 }
 
 // applySnapshotsParam honours ?snapshots=refs, which asks for only the
@@ -753,7 +808,7 @@ func (s *Server) vendCredentials(r *http.Request, location string, canWrite func
 	}
 
 	principal := s3_constants.GetIdentityNameFromContext(r)
-	credentials, err := s.credentialVendor.VendTableCredentials(r.Context(), principal, bucket, prefix, canWrite == nil || !canWrite())
+	credentials, err := s.credentialVendor.VendTableCredentials(r.Context(), principal, bucket, prefix, canWrite == nil || !canWrite(), requestedCredentialDuration(r))
 	if err != nil {
 		glog.Warningf("Iceberg: failed to vend credentials for %s: %v", location, err)
 		return nil
@@ -773,6 +828,16 @@ func (s *Server) vendCredentials(r *http.Request, location string, canWrite func
 	return vended
 }
 
+// vendedUntil returns when the credentials in config expire, or zero if it
+// carries none.
+func vendedUntil(config iceberg.Properties) time.Time {
+	ms, err := strconv.ParseInt(config["s3.session-token-expires-at-ms"], 10, 64)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.UnixMilli(ms)
+}
+
 // mayUpdateTable reports whether the caller may commit to the table the
 // credentials would cover. The session stays read-only when it may not, so
 // the vend carries no more authority than the caller holds at the catalog.
@@ -786,6 +851,9 @@ func (s *Server) mayUpdateTable(r *http.Request, bucketName string, namespace []
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		return s.tablesManager.AuthorizeUpdateTable(r.Context(), s3tables.NewManagerClient(client), updateReq, identityName)
 	})
+	if err == nil {
+		err = s.tablesManager.CheckVectorNamespaceWrite(r.Context(), s.filerClient, bucketName, namespace)
+	}
 	if err != nil {
 		glog.V(1).Infof("Iceberg: UpdateTable check for %s/%s failed, vending read-only: %v", bucketName, tableName, err)
 	}
@@ -866,7 +934,8 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	// delete, so we can purge data files afterwards. The catalog is the
 	// authoritative owner of this mapping — if the table is not registered,
 	// there is nothing to clean up and DeleteTable will return NoSuchTable.
-	var storedMetadataLocation string
+	var storedMetadataLocation, storedVersionToken string
+	var storedCreatedAt time.Time
 	lookupReq := &s3tables.GetTableRequest{
 		TableBucketARN: bucketARN,
 		Namespace:      namespace,
@@ -879,12 +948,15 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	})
 	if lookupErr == nil {
 		storedMetadataLocation = lookupResp.MetadataLocation
+		storedCreatedAt = lookupResp.CreatedAt
+		storedVersionToken = lookupResp.VersionToken
 	}
 
 	deleteReq := &s3tables.DeleteTableRequest{
 		TableBucketARN: bucketARN,
 		Namespace:      namespace,
 		Name:           tableName,
+		VersionToken:   storedVersionToken,
 	}
 
 	err := s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
@@ -910,7 +982,13 @@ func (s *Server) handleDropTable(w http.ResponseWriter, r *http.Request) {
 	if storedMetadataLocation != "" {
 		if tableLoc := tableLocationFromMetadataLocation(storedMetadataLocation); tableLoc != "" {
 			if dataBucket, dataPath, parseErr := parseS3Location(tableLoc); parseErr == nil {
-				if cleanupErr := s.cleanupStaleTableLocation(r.Context(), dataBucket, dataPath); cleanupErr != nil {
+				var holdsFiles func(filer_pb.SeaweedFilerClient, string) (bool, error)
+				if !storedCreatedAt.IsZero() {
+					holdsFiles = func(client filer_pb.SeaweedFilerClient, dir string) (bool, error) {
+						return s3tables.DirHoldsFiles(r.Context(), client, dir, storedCreatedAt)
+					}
+				}
+				if cleanupErr := s.cleanupStaleTableLocation(r.Context(), dataBucket, dataPath, holdsFiles); cleanupErr != nil {
 					glog.V(1).Infof("Iceberg: failed to purge dropped table location s3://%s/%s: %v", dataBucket, dataPath, cleanupErr)
 				}
 			}
@@ -978,6 +1056,12 @@ func (s *Server) handleRenameTable(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
+// tableAlreadyExists answers a create for a name that holds a table with the
+// 409 the Iceberg REST spec defines for it.
+func tableAlreadyExists(namespace []string, tableName string) *icebergRequestError {
+	return &icebergRequestError{http.StatusConflict, "AlreadyExistsException", fmt.Sprintf("Table already exists: %s.%s", strings.Join(namespace, "."), tableName)}
+}
+
 // isNoSuchTableError reports whether an error from the S3 Tables manager
 // indicates the target table is not registered in the catalog.
 func isNoSuchTableError(err error) bool {
@@ -997,13 +1081,14 @@ func isNoSuchTableError(err error) bool {
 // empty location (e.g. Trino CTAS) can proceed after a DROP. Callers must
 // have confirmed via the catalog that no table is registered at this name —
 // live tables must never be touched by this helper. Missing paths are not
-// an error.
+// an error. A location for which a non-nil holdsFiles reports files the
+// dropped entry did not write is left alone.
 //
 // The tablePath is validated to contain only safe, relative segments before
 // being joined with the bucket prefix, so a maliciously crafted location
 // (e.g. containing "..") cannot escape the bucket subtree and delete data
 // outside of it.
-func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tablePath string) error {
+func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tablePath string, holdsFiles func(filer_pb.SeaweedFilerClient, string) (bool, error)) error {
 	tablePath = strings.Trim(tablePath, "/")
 	if bucketName == "" || tablePath == "" {
 		return nil
@@ -1022,6 +1107,33 @@ func (s *Server) cleanupStaleTableLocation(ctx context.Context, bucketName, tabl
 		return fmt.Errorf("cleanupStaleTableLocation: refusing unsafe table path %q", tablePath)
 	}
 	return s.filerClient.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		checkUnclaimed := func() error {
+			roots, err := s3tables.CatalogRecordRoots(ctx, client, bucketName)
+			if err != nil {
+				return err
+			}
+			if s3tables.RootClaimed(roots, "", path.Join(parentDir, name)) {
+				return s3tables.ErrLocationInUse
+			}
+			return nil
+		}
+		if err := checkUnclaimed(); err != nil {
+			return err
+		}
+		if holdsFiles != nil {
+			holds, err := holdsFiles(client, path.Join(parentDir, name))
+			if err != nil {
+				return err
+			}
+			if holds {
+				return fmt.Errorf("keeping %s: it holds files the dropped entry did not write", path.Join(parentDir, name))
+			}
+			// The scan takes time in proportion to the tree; a record that
+			// claimed the location meanwhile keeps it.
+			if err := checkUnclaimed(); err != nil {
+				return err
+			}
+		}
 		err := filer_pb.DoRemove(ctx, client, parentDir, name, true, true, true, false, nil)
 		if err == nil || errors.Is(err, filer_pb.ErrNotFound) {
 			return nil

@@ -2,13 +2,17 @@ package weed_server
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"hash"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +24,7 @@ import (
 
 	"github.com/seaweedfs/seaweedfs/weed/pb"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_objectlock"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/chunk_cache"
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
@@ -49,6 +54,7 @@ type WebDavOption struct {
 	SharedReaderCacheBudget *filer.ReaderCacheBudget
 	SharedReaderCache       *filer.ReaderCache
 	MaxMB                   int
+	BasicAuth               *security.BasicAuth
 }
 
 type WebDavServer struct {
@@ -77,21 +83,112 @@ func NewWebDavServer(option *WebDavOption) (ws *WebDavServer, err error) {
 		fs = NewWrappedFs(fs, path.Clean(option.FilerRootPath))
 	}
 
-	ws = &WebDavServer{
-		option:         option,
-		grpcDialOption: security.LoadClientTLS(util.GetViper(), "grpc.filer"),
-		Handler: listedEntriesHandler{
-			next: copyMoveGuardHandler{
-				fs: fs,
-				next: &webdav.Handler{
-					FileSystem: fs,
-					LockSystem: webdav.NewMemLS(),
-				},
+	var handler http.Handler = listedEntriesHandler{
+		next: copyMoveGuardHandler{
+			fs: fs,
+			next: &webdav.Handler{
+				FileSystem: fs,
+				LockSystem: webdav.NewMemLS(),
 			},
 		},
 	}
+	if option.BasicAuth != nil {
+		handler = basicAuthHandler{auth: option.BasicAuth, next: handler}
+	}
+
+	ws = &WebDavServer{
+		option:         option,
+		grpcDialOption: security.LoadClientTLS(util.GetViper(), "grpc.filer"),
+		Handler:        handler,
+	}
 
 	return ws, nil
+}
+
+type basicAuthHandler struct {
+	auth *security.BasicAuth
+	next http.Handler
+}
+
+func (h basicAuthHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	if !h.auth.Allows(r) {
+		w.Header().Set("WWW-Authenticate", `Basic realm="SeaweedFS WebDAV", charset="UTF-8"`)
+		http.Error(w, http.StatusText(http.StatusUnauthorized), http.StatusUnauthorized)
+		return
+	}
+	h.next.ServeHTTP(w, r)
+}
+
+// putOutcomeKey carries the putOutcome a PUT's WebDavFileSystem calls fill
+type putOutcomeKey struct{}
+
+// putOutcome records whether OpenFile replaced an existing entry, so the PUT
+// can answer 204 instead of 201, and the ETag of what Close committed:
+// webdav.Handler takes the ETag from a Stat made before Close
+type putOutcome struct {
+	replaced  bool
+	committed bool
+	etag      string
+	// mtime is the modification time the client sent in X-OC-Mtime (Unix
+	// seconds), 0 when it sent none; it replaces the upload time
+	mtime int64
+}
+
+// putMtime is the X-OC-Mtime of the PUT behind ctx, or now when there is none
+func putMtime(ctx context.Context) int64 {
+	if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok && outcome.mtime > 0 {
+		return outcome.mtime
+	}
+	return time.Now().Unix()
+}
+
+// parseOCMtime reads X-OC-Mtime as ownCloud and Nextcloud clients send it:
+// Unix seconds, possibly with a fraction; anything else is ignored
+func parseOCMtime(v string) int64 {
+	if v == "" {
+		return 0
+	}
+	f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+	if err != nil || !(f > 0 && f <= math.MaxInt32*4) {
+		return 0
+	}
+	return int64(f)
+}
+
+// putOutcomeWriter turns the 201 of a PUT that replaced a file into 204,
+// swallows the status text webdav.Handler writes after it, and sends the
+// committed content's ETag
+type putOutcomeWriter struct {
+	http.ResponseWriter
+	outcome   *putOutcome
+	noContent bool
+}
+
+func (w *putOutcomeWriter) WriteHeader(code int) {
+	// the X-OC-Mtime was applied when the entry was created and again when
+	// its content was committed
+	if code == http.StatusCreated && w.outcome.mtime > 0 {
+		w.Header().Set("X-OC-Mtime", "accepted")
+	}
+	if code == http.StatusCreated && w.outcome.committed {
+		if w.outcome.etag != "" {
+			w.Header().Set("ETag", `"`+w.outcome.etag+`"`)
+		} else {
+			w.Header().Del("ETag")
+		}
+	}
+	if code == http.StatusCreated && w.outcome.replaced {
+		code = http.StatusNoContent
+		w.noContent = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *putOutcomeWriter) Write(b []byte) (int, error) {
+	if w.noContent {
+		return len(b), nil
+	}
+	return w.ResponseWriter.Write(b)
 }
 
 // an overwriting MOVE or COPY removes the destination before reading the
@@ -102,12 +199,150 @@ type copyMoveGuardHandler struct {
 	next http.Handler
 }
 
+// deferredDeleteFS defers a destination's delete to the rename that follows
+// it: x/net removes an existing MOVE destination before Rename, leaving it
+// lost when the rename cannot complete. The filer's rename replaces the
+// target in one transaction, so the delete is skipped here; a file vs.
+// collection clash cannot merge in place and moves the target aside, which
+// the refused rename then restores.
+type deferredDeleteFS struct {
+	webdav.FileSystem
+	dst string
+}
+
+func (f deferredDeleteFS) RemoveAll(ctx context.Context, name string) error {
+	if strings.TrimRight(name, "/") == strings.TrimRight(f.dst, "/") {
+		return nil
+	}
+	return f.FileSystem.RemoveAll(ctx, name)
+}
+
+func (f deferredDeleteFS) Rename(ctx context.Context, oldName, newName string) error {
+	// a file vs. collection clash cannot merge in place, and a collection
+	// only replaces an empty one — those targets are moved aside rather
+	// than deleted outright, as moveFiles would have done, so a refused
+	// rename leaves the destination's contents to restore
+	src, srcErr := f.FileSystem.Stat(ctx, oldName)
+	dst, dstErr := f.FileSystem.Stat(ctx, newName)
+	if srcErr == nil && dstErr == nil {
+		clashing := src.IsDir() != dst.IsDir()
+		if !clashing && dst.IsDir() {
+			nonEmpty, err := nonEmptyDir(ctx, f.FileSystem, newName)
+			if err != nil {
+				return err
+			}
+			clashing = nonEmpty
+		}
+		if clashing {
+			return renameOverTarget(ctx, f.FileSystem, oldName, newName)
+		}
+	}
+	return f.FileSystem.Rename(ctx, oldName, newName)
+}
+
+// renameOverTarget parks a clashing rename target under a hidden sibling
+// name so a refused rename can put it back; the parked entry is only
+// removed once the move has landed.
+func renameOverTarget(ctx context.Context, fs webdav.FileSystem, oldName, newName string) error {
+	dir, base := path.Split(strings.TrimRight(newName, "/"))
+	spare := fmt.Sprintf("%s.%s.webdav-moved-%x", dir, base, uint32(util.RandomInt32()))
+	if err := fs.Rename(ctx, newName, spare); err != nil {
+		return err
+	}
+	if err := fs.Rename(ctx, oldName, newName); err != nil {
+		// a client disconnect cancels ctx mid-move; restoration gets its
+		// own deadline, started after the move so its duration is not eaten
+		restoreCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+		defer cancel()
+		// newName may have been claimed while the target was parked; the
+		// restore must refuse to replace it rather than clobber new data
+		var backErr error
+		if nrf, ok := fs.(interface {
+			rename(context.Context, string, string, bool) error
+		}); ok {
+			backErr = nrf.rename(restoreCtx, spare, newName, true)
+		} else {
+			backErr = fs.Rename(restoreCtx, spare, newName)
+		}
+		if backErr != nil {
+			glog.WarningfCtx(restoreCtx, "restore moved-aside %s to %s: %v", spare, newName, backErr)
+		}
+		return err
+	}
+	cleanupCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Minute)
+	defer cancel()
+	var removeErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		if attempt > 0 {
+			time.Sleep(2 * time.Second)
+		}
+		if removeErr = fs.RemoveAll(cleanupCtx, spare); removeErr == nil {
+			return nil
+		}
+	}
+	// the move is done, so it still reports success; the warning names the
+	// parked sibling for recovery instead of leaving it hidden
+	glog.WarningfCtx(cleanupCtx, "moved-aside %s remains parked after failed removes: %v", spare, removeErr)
+	return nil
+}
+
+// nonEmptyDir reports whether a collection holds entries: the rename below
+// replaces the target's own entry, which a non-empty collection refuses.
+func nonEmptyDir(ctx context.Context, fs webdav.FileSystem, name string) (bool, error) {
+	dir, err := fs.OpenFile(ctx, name, os.O_RDONLY, 0)
+	if err != nil {
+		return false, err
+	}
+	defer dir.Close()
+	entries, err := dir.Readdir(1)
+	if err == io.EOF {
+		return false, nil
+	}
+	return len(entries) > 0, err
+}
+
+// moveHandler runs an overwriting MOVE onto an existing destination against
+// deferredDeleteFS, so the target survives a refused or failed rename.
+func (h copyMoveGuardHandler) moveHandler(r *http.Request) http.Handler {
+	next, ok := h.next.(*webdav.Handler)
+	if !ok || r.Header.Get("Overwrite") == "F" {
+		return h.next
+	}
+	u, err := url.Parse(r.Header.Get("Destination"))
+	if err != nil || u.Host != "" && u.Host != r.Host {
+		return h.next
+	}
+	if _, err := h.fs.Stat(r.Context(), u.Path); err != nil {
+		return h.next
+	}
+	inner := *next
+	inner.FileSystem = deferredDeleteFS{FileSystem: inner.FileSystem, dst: u.Path}
+	return &inner
+}
+
 func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	// a PUT that replaces a file answers 204 (RFC 9110 9.3.4); webdav.Handler
+	// always answers 201, so OpenFile reports a replace on the request
+	// context and the writer rewrites the status it sends
+	if r.Method == "PUT" {
+		outcome := &putOutcome{mtime: parseOCMtime(r.Header.Get("X-OC-Mtime"))}
+		w = &putOutcomeWriter{ResponseWriter: w, outcome: outcome}
+		r = r.WithContext(context.WithValue(r.Context(), putOutcomeKey{}, outcome))
+	}
+	// RFC 4918 10.6: a missing Overwrite header means T, but webdav.Handler
+	// only overwrites on MOVE when it is set (golang/go#66059)
+	if r.Method == "MOVE" && len(r.Header.Values("Overwrite")) == 0 {
+		r.Header.Set("Overwrite", "T")
+	}
+	next := h.next
+	if r.Method == "MOVE" {
+		next = h.moveHandler(r)
+	}
 	if r.Method == "MOVE" || r.Method == "COPY" {
 		// a foreign-host Destination is another server's problem: the webdav
 		// handler answers 502, so the local checks below do not apply
 		if u, err := url.Parse(r.Header.Get("Destination")); err == nil && u.Host != "" && u.Host != r.Host {
-			h.next.ServeHTTP(w, r)
+			next.ServeHTTP(w, r)
 			return
 		}
 		if u, err := url.Parse(r.Header.Get("Destination")); err == nil {
@@ -161,7 +396,7 @@ func (h copyMoveGuardHandler) ServeHTTP(w http.ResponseWriter, r *http.Request) 
 			}
 		}
 	}
-	h.next.ServeHTTP(w, r)
+	next.ServeHTTP(w, r)
 }
 
 // adapted from https://github.com/mattn/davfs/blob/master/plugin/mysql/mysql.go
@@ -180,6 +415,7 @@ type FileInfo struct {
 	mode         os.FileMode
 	modifiedTime time.Time
 	etag         string
+	md5          []byte // content MD5 when the filer has it
 	isDirectory  bool
 }
 
@@ -195,7 +431,7 @@ func (fi *FileInfo) ETag(ctx context.Context) (string, error) {
 		// an empty DAV:getetag is not a valid entity-tag; let webdav derive one
 		return "", webdav.ErrNotImplemented
 	}
-	return fi.etag, nil
+	return `"` + fi.etag + `"`, nil
 }
 
 type WebDavFile struct {
@@ -209,6 +445,14 @@ type WebDavFile struct {
 	reader           *filer.ChunkReadAt
 	bufWriter        *buffered_writer.BufferedWriteCloser
 	ctx              context.Context
+	info             *FileInfo // what OpenFile found, for DeadProps; nil for created files
+	created          bool      // this open created or replaced the entry, so a failed upload removes it
+	createdTsNs      int64     // commit stamp of that entry; a version another writer stored is kept
+	// a created file written front to back is hashed as it is written, so
+	// its content MD5 can be stored; any other write leaves the MD5 unknown
+	hasher     hash.Hash
+	hashed     int64
+	hashBroken bool
 }
 
 func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
@@ -249,7 +493,9 @@ func NewWebDavFileSystem(option *WebDavOption) (webdav.FileSystem, error) {
 	// a volume's locations, so a read that failed against every cached location
 	// looks the volume up again instead of retrying a server that has moved or
 	// died.
-	t.filerClient = wdclient.NewFilerClient([]pb.ServerAddress{option.Filer}, option.GrpcDialOption, "")
+	t.filerClient = wdclient.NewFilerClient([]pb.ServerAddress{option.Filer}, option.GrpcDialOption, "", &wdclient.FilerClientOption{
+		FilerTokenSource: security.FilerAdminToken,
+	})
 	if option.SharedReaderCache != nil {
 		t.readerCache = option.SharedReaderCache
 	} else {
@@ -267,7 +513,7 @@ var _ = filer_pb.FilerClient(&WebDavFileSystem{})
 func (fs *WebDavFileSystem) WithFilerClient(streamingMode bool, fn func(filer_pb.SeaweedFilerClient) error) error {
 
 	return pb.WithGrpcClient(context.Background(), streamingMode, fs.signature, func(grpcConnection *grpc.ClientConn) error {
-		client := filer_pb.NewSeaweedFilerClient(grpcConnection)
+		client := filer_pb.NewSeaweedFilerClient(security.WithFilerClientAuth(grpcConnection, security.FilerAdminToken))
 		return fn(client)
 	}, fs.option.Filer.ToGrpcAddress(), false, fs.option.GrpcDialOption)
 
@@ -377,24 +623,20 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		if err := fs.checkParentDir(ctx, dir); err != nil {
 			return nil, err
 		}
-		fi, err := fs.stat(ctx, fullFilePath)
-		if err == nil {
-			if flag&os.O_EXCL != 0 || fi.IsDir() {
-				return nil, os.ErrExist
-			}
-			fs.removeAll(ctx, fullFilePath, false)
-		} else if err != os.ErrNotExist {
+		if err := fs.checkWritable(ctx, fullFilePath); err != nil {
 			return nil, err
 		}
 
+		var resp *filer_pb.CreateEntryResponse
 		err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-			if err := filer_pb.CreateEntry(context.Background(), client, &filer_pb.CreateEntryRequest{
+			var err error
+			resp, err = filer_pb.CreateEntryWithResponse(context.Background(), client, &filer_pb.CreateEntryRequest{
 				Directory: dir,
 				Entry: &filer_pb.Entry{
 					Name:        name,
 					IsDirectory: perm&os.ModeDir > 0,
 					Attributes: &filer_pb.FuseAttributes{
-						Mtime:    0,
+						Mtime:    putMtime(ctx),
 						Crtime:   time.Now().Unix(),
 						FileMode: uint32(perm),
 						Uid:      fs.option.Uid,
@@ -402,14 +644,26 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 						TtlSec:   0,
 					},
 				},
+				OExcl:      flag&os.O_EXCL != 0,
 				Signatures: []int32{fs.signature},
-			}); err != nil {
-				return fmt.Errorf("create %s: %v", fullFilePath, err)
-			}
-			return nil
+			})
+			return err
 		})
 		if err != nil {
-			return nil, err
+			// a taken name — an exclusive create, or a file landing on a
+			// directory — is the os.ErrExist x/net/webdav answers 405 for
+			if errors.Is(err, filer_pb.ErrEntryAlreadyExists) || errors.Is(err, filer_pb.ErrExistingIsDirectory) {
+				return nil, os.ErrExist
+			}
+			return nil, fmt.Errorf("create %s: %w", fullFilePath, err)
+		}
+		// the filer fills OldEntry under its path lock while writing, so the
+		// outcome matches what the write did even against racing writers: a
+		// PUT that landed on an entry answers 204, a fresh create answers 201
+		if resp.GetMetadataEvent().GetEventNotification().GetOldEntry() != nil {
+			if outcome, ok := ctx.Value(putOutcomeKey{}).(*putOutcome); ok {
+				outcome.replaced = true
+			}
 		}
 		return &WebDavFile{
 			fs:          fs,
@@ -417,6 +671,8 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 			isDirectory: false,
 			bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 			ctx:         ctx,
+			created:     true,
+			createdTsNs: resp.GetMetadataEvent().GetEventNotification().GetNewEntry().GetCommitTsNs(),
 		}, nil
 	}
 
@@ -431,12 +687,14 @@ func (fs *WebDavFileSystem) OpenFile(ctx context.Context, fullFilePath string, f
 		fullFilePath += "/"
 	}
 
+	info, _ := fi.(*FileInfo)
 	return &WebDavFile{
 		fs:          fs,
 		name:        fullFilePath,
 		isDirectory: false,
 		bufWriter:   buffered_writer.NewBufferedWriteCloser(fs.option.MaxMB * 1024 * 1024),
 		ctx:         ctx,
+		info:        info,
 	}, nil
 
 }
@@ -451,9 +709,34 @@ func (fs *WebDavFileSystem) removeAll(ctx context.Context, fullFilePath string, 
 	if fullpath == "/" {
 		return os.ErrInvalid
 	}
+	entry, err := fs.getEntry(ctx, string(fullpath))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := fs.checkEntryProtected(ctx, string(fullpath), entry); err != nil {
+		return err
+	}
+	if entry.IsDirectory && recursive {
+		if err := fs.checkSubtreeProtected(ctx, string(fullpath)); err != nil {
+			return err
+		}
+	}
 	dir, name := fullpath.DirAndName()
 
-	return filer_pb.Remove(context.Background(), fs, dir, name, true, recursive, false, false, []int32{fs.signature})
+	return fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		_, err := filer_pb.DoRemoveRequest(ctx, client, &filer_pb.DeleteEntryRequest{
+			Directory:        dir,
+			Name:             name,
+			IsDeleteData:     true,
+			IsRecursive:      recursive,
+			Signatures:       []int32{fs.signature},
+			ExpectedExtended: s3_objectlock.ObjectLockState(entry),
+		})
+		return err
+	})
 
 }
 
@@ -465,6 +748,10 @@ func (fs *WebDavFileSystem) RemoveAll(ctx context.Context, name string) error {
 }
 
 func (fs *WebDavFileSystem) Rename(ctx context.Context, oldName, newName string) error {
+	return fs.rename(ctx, oldName, newName, false)
+}
+
+func (fs *WebDavFileSystem) rename(ctx context.Context, oldName, newName string, failIfExists bool) error {
 
 	glog.V(2).Infof("WebDavFileSystem.Rename %v to %v", oldName, newName)
 
@@ -485,11 +772,13 @@ func (fs *WebDavFileSystem) Rename(ctx context.Context, oldName, newName string)
 		return os.ErrInvalid
 	}
 
-	_, err = fs.stat(ctx, newName)
-	if err == nil {
-		return os.ErrExist
-	}
-	if err != os.ErrNotExist {
+	// an existing target is replaced inside the rename's transaction; a
+	// failed lookup aborts the move here
+	if oldName != newName {
+		if err := fs.checkRenameProtected(ctx, oldName, newName); err != nil {
+			return err
+		}
+	} else if _, err = fs.stat(ctx, newName); err != nil && err != os.ErrNotExist {
 		return err
 	}
 
@@ -503,10 +792,11 @@ func (fs *WebDavFileSystem) Rename(ctx context.Context, oldName, newName string)
 	return fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
 		request := &filer_pb.AtomicRenameEntryRequest{
-			OldDirectory: oldDir,
-			OldName:      oldBaseName,
-			NewDirectory: newDir,
-			NewName:      newBaseName,
+			OldDirectory:       oldDir,
+			OldName:            oldBaseName,
+			NewDirectory:       newDir,
+			NewName:            newBaseName,
+			FailIfTargetExists: failIfExists,
 		}
 
 		_, err := client.AtomicRenameEntry(ctx, request)
@@ -545,6 +835,34 @@ func (fs *WebDavFileSystem) stat(ctx context.Context, fullFilePath string) (os.F
 	return toFileInfo(fullpath, entry), nil
 }
 
+// contentETag is the filer ETag when it tells contents apart: one built from
+// chunks stored without a digest is shared by every file with as many chunks,
+// and one for inline content by every inline file, so those are tagged by the
+// inline bytes or by where the chunks are stored.
+func contentETag(entry *filer_pb.Entry) string {
+	if entry.Attributes == nil || entry.Attributes.Md5 == nil {
+		if len(entry.Content) > 0 {
+			return util.Md5String(entry.Content)
+		}
+		for _, chunk := range entry.GetChunks() {
+			if chunk.ETag == "" {
+				return chunkLayoutETag(entry.GetChunks())
+			}
+		}
+	}
+	return filer.ETag(entry)
+}
+
+// chunkLayoutETag tags chunks by their file ids and placement: rewritten
+// content is stored in new chunks, and entries sharing chunks share content.
+func chunkLayoutETag(chunks []*filer_pb.FileChunk) string {
+	h := util.NewMd5()
+	for _, chunk := range chunks {
+		fmt.Fprintf(h, "%s,%d,%d,%d;", chunk.GetFileIdString(), chunk.Offset, chunk.Size, chunk.ModifiedTsNs)
+	}
+	return fmt.Sprintf("%x", h.Sum(nil))
+}
+
 func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 	// Name is what WebDAV publishes as DAV:displayname; clients that build a
 	// child URL from it reach nothing when it carries the whole path.
@@ -554,7 +872,8 @@ func toFileInfo(fullpath util.FullPath, entry *filer_pb.Entry) *FileInfo {
 		name:         fp.Name(),
 		mode:         os.FileMode(entry.Attributes.FileMode),
 		modifiedTime: time.Unix(entry.Attributes.Mtime, 0),
-		etag:         filer.ETag(entry),
+		etag:         contentETag(entry),
+		md5:          contentMd5(entry),
 		isDirectory:  entry.IsDirectory,
 	}
 
@@ -621,9 +940,11 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 			chunk, flushErr = f.saveDataAsChunk(util.NewBytesReader(data), f.name, offset, time.Now().UnixNano(), uint64(len(data)))
 
 			if flushErr != nil {
-				if f.entry.Attributes.Mtime == 0 {
-					if err := f.fs.removeAll(ctx, f.name, false); err != nil {
-						glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+				if f.created {
+					if stored, _, _, _ := filer_pb.GetEntry(ctx, f.fs, fullPath); stored != nil && stored.CommitTsNs == f.createdTsNs {
+						if err := f.fs.removeAll(ctx, f.name, false); err != nil {
+							glog.Errorf("bufWriter.Flush remove file error: %+v", f.name)
+						}
 					}
 				}
 				return fmt.Errorf("%s upload result: %v", f.name, flushErr)
@@ -645,8 +966,12 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 				f.entry.Chunks = manifestedChunks
 			}
 
+			if err := f.fs.checkWritable(ctx, f.name); err != nil {
+				return err
+			}
 			flushErr := f.fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
-				f.entry.Attributes.Mtime = time.Now().Unix()
+				f.entry.Attributes.Mtime = putMtime(f.requestContext())
+				f.entry.Attributes.Md5 = f.contentMd5()
 
 				request := &filer_pb.UpdateEntryRequest{
 					Directory:  dir,
@@ -664,7 +989,11 @@ func (f *WebDavFile) Write(buf []byte) (int, error) {
 		}
 	}
 
+	f.hashWrite(buf)
 	written, err := f.bufWriter.Write(buf)
+	if err != nil || written != len(buf) {
+		f.hashBroken = true
+	}
 
 	if err == nil {
 		f.entry.Attributes.FileSize = uint64(max(f.off+int64(written), int64(f.entry.Attributes.FileSize)))
@@ -691,6 +1020,10 @@ func (f *WebDavFile) Close() error {
 	err := f.bufWriter.Close()
 
 	if f.entry != nil {
+		if outcome, ok := f.requestContext().Value(putOutcomeKey{}).(*putOutcome); ok && err == nil {
+			outcome.committed = true
+			outcome.etag = contentETag(f.entry)
+		}
 		f.entry = nil
 		f.visibleIntervals = nil
 	}

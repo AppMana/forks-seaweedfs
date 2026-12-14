@@ -26,6 +26,9 @@
 {{-     if and $https (gt (int $https) 0) }}
 {{-       $ports = append $ports $https }}
 {{-     end }}
+{{-     with (include "seaweedfs.mqBroker" (list $ "allInOne") | fromJson).port }}
+{{-       $ports = append $ports (int .) }}
+{{-     end }}
 {{-   end }}
 {{-   if .Values.allInOne.sftp.enabled }}
 {{-     $ports = append $ports (.Values.allInOne.sftp.port | default .Values.sftp.port) }}
@@ -62,6 +65,9 @@
 {{-     if and .Values.filer.s3.httpsPort (gt (int .Values.filer.s3.httpsPort) 0) }}
 {{-       $ports = append $ports .Values.filer.s3.httpsPort }}
 {{-     end }}
+{{-     with (include "seaweedfs.mqBroker" (list $ "filer") | fromJson).port }}
+{{-       $ports = append $ports (int .) }}
+{{-     end }}
 {{-   end }}
 {{-   $targets = append $targets (dict "component" "filer" "ports" $ports) }}
 {{- end }}
@@ -75,6 +81,9 @@
 {{-   end }}
 {{-   if .Values.s3.lancePort }}
 {{-     $ports = append $ports .Values.s3.lancePort }}
+{{-   end }}
+{{-   with (include "seaweedfs.mqBroker" (list $ "s3") | fromJson).port }}
+{{-     $ports = append $ports (int .) }}
 {{-   end }}
 {{-   if .Values.s3.metricsPort }}
 {{-     $ports = append $ports .Values.s3.metricsPort }}
@@ -104,10 +113,22 @@
 {{-   if .Values.worker.metricsPort }}
 {{-     $ports = append $ports .Values.worker.metricsPort }}
 {{-   end }}
-{{-   if and .Values.worker.lanceMetricsPort (include "seaweedfs.worker.lanceNamespaceUrl" .) }}
+{{-   if and .Values.worker.lanceMetricsPort (include "seaweedfs.worker.lanceEnabled" .) }}
 {{-     $ports = append $ports .Values.worker.lanceMetricsPort }}
 {{-   end }}
 {{-   $targets = append $targets (dict "component" "worker" "ports" $ports) }}
+{{- end }}
+
+{{- if .Values.vector.enabled }}
+{{-   $ports := list .Values.vector.port }}
+{{-   if .Values.vector.metricsPort }}
+{{-     $ports = append $ports .Values.vector.metricsPort }}
+{{-   end }}
+{{-   $targets = append $targets (dict "component" "vector" "ports" $ports) }}
+{{- end }}
+
+{{- if and .Values.vector.enabled .Values.vector.createBuckets }}
+{{-   $targets = append $targets (dict "component" "vector-bucket-hook" "ports" (list)) }}
 {{- end }}
 
 {{- if .Values.cosi.enabled }}
@@ -143,7 +164,7 @@
        every component the chart can produce rather than the ones enabled here,
        so one values file can still carry overrides for a component this release
        leaves off. */}}
-{{- $known := list "master" "filer" "s3" "sftp" "admin" "worker" "volume" "bucket-hook" "volume-resize-hook" "objectstorage-provisioner" "seaweedfs-all-in-one" }}
+{{- $known := list "vector" "vector-bucket-hook" "master" "filer" "s3" "sftp" "admin" "worker" "volume" "bucket-hook" "volume-resize-hook" "objectstorage-provisioner" "seaweedfs-all-in-one" }}
 {{- range $vname, $_ := (.Values.volumes | default dict) }}
 {{-   $known = append $known (trimSuffix "-" (printf "volume-%s" $vname)) }}
 {{- end }}
@@ -161,13 +182,14 @@ apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
   name: {{ include "seaweedfs.componentName" (list $ ($target.name | default $component)) }}
-  namespace: {{ $.Release.Namespace }}
+  namespace: {{ include "seaweedfs.namespace" $ | quote }}
   labels:
     app.kubernetes.io/name: {{ include "seaweedfs.name" $ | quote }}
     helm.sh/chart: {{ $.Chart.Name }}-{{ $.Chart.Version | replace "+" "_" }}
     app.kubernetes.io/managed-by: {{ $.Release.Service | quote }}
     app.kubernetes.io/instance: {{ $.Release.Name | quote }}
     app.kubernetes.io/component: {{ $component | quote }}
+    {{- with include "seaweedfs.commonLabels" $ }}{{ . | nindent 4 }}{{ end }}
 {{- if $target.hook }}
   annotations:
     {{- /* Only before-hook-creation: the policy has to outlive the Job it

@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
-	"io"
 	"net/http"
 	"strings"
 
@@ -12,6 +11,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/s3api/s3notification"
 	stats_collect "github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 )
@@ -23,6 +23,17 @@ const (
 type deleteMutationResult struct {
 	versionId    string
 	deleteMarker bool
+	logTsNs      int64 // the filer's stamp of the commit, 0 when the path returns none
+}
+
+// removedEvent is the event a delete that produced result publishes: a delete
+// that left a marker in place of the key is DeleteMarkerCreated.
+func removedEvent(bucket, object, requestedVersionId string, result deleteMutationResult) s3notification.Event {
+	name := s3notification.EventObjectRemovedDelete
+	if requestedVersionId == "" && result.deleteMarker {
+		name = s3notification.EventObjectRemovedDeleteMarkerCreated
+	}
+	return s3notification.Event{Name: name, Bucket: bucket, Key: object, VersionID: result.versionId, LogTsNs: result.logTsNs}
 }
 
 func deleteErrorFromCode(code s3err.ErrorCode, key, versionId string) DeleteError {
@@ -96,7 +107,7 @@ func (s3a *S3ApiServer) validateDeleteIfMatch(entry *filer_pb.Entry, ifMatch str
 	if ifMatch == "*" {
 		return s3err.ErrNone
 	}
-	if !s3a.etagMatches(ifMatch, s3a.getObjectETag(entry)) {
+	if !s3a.etagMatches(ifMatch, s3a.getObjectETag(entry), false) {
 		return s3err.ErrPreconditionFailed
 	}
 	return s3err.ErrNone
@@ -132,6 +143,15 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 	switch {
 	case versionId != "":
 		versionEntry, versionLookupErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+		nullMarker := false
+		if versionId == "null" && errors.Is(versionLookupErr, filer_pb.ErrNotFound) {
+			marker, markerErr := s3a.nullDeleteMarkerEntry(bucket, object)
+			if markerErr != nil {
+				glog.Errorf("deleteVersionedObject: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
+				return result, s3err.ErrInternalError
+			}
+			versionEntry, versionLookupErr, nullMarker = marker, nil, marker != nil
+		}
 		if versionLookupErr == nil && versionEntry != nil && versionEntry.Extended != nil {
 			if deleteMarker, ok := versionEntry.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(deleteMarker) == "true" {
 				result.deleteMarker = true
@@ -142,20 +162,37 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 			glog.V(2).Infof("deleteVersionedObject: object lock check failed for %s/%s version %s: %v", bucket, object, versionId, err)
 			return result, s3err.ErrAccessDenied
 		}
-		if err := s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false); err != nil {
-			glog.Errorf("deleteVersionedObject: failed to delete specific version %s for %s/%s: %v", versionId, bucket, object, err)
+		var deleteErr error
+		if nullMarker {
+			// The marker was read from the key's owner, so it is deleted there.
+			if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
+				if logTsNs, code, settled := s3a.routedDeleteNullMarker(owner, bucket, object, false, nil); settled {
+					if code != s3err.ErrNone {
+						return result, code
+					}
+					result.versionId, result.logTsNs = versionId, logTsNs
+					return result, s3err.ErrNone
+				}
+			}
+			deleteErr = s3a.deleteVersionFile(r.Context(), bucket, s3_constants.NormalizeObjectKey(object), versionId, false)
+		} else {
+			deleteErr = s3a.deleteSpecificObjectVersion(r.Context(), bucket, object, versionId, false)
+		}
+		if deleteErr != nil {
+			glog.Errorf("deleteVersionedObject: failed to delete specific version %s for %s/%s: %v", versionId, bucket, object, deleteErr)
 			return result, s3err.ErrInternalError
 		}
 		result.versionId = versionId
 		return result, s3err.ErrNone
 
 	case versioningState == s3_constants.VersioningEnabled:
-		deleteMarkerVersionId, err := s3a.createDeleteMarker(bucket, object)
+		deleteMarkerVersionId, logTsNs, err := s3a.createDeleteMarker(bucket, object)
 		if err != nil {
 			glog.Errorf("deleteVersionedObject: failed to create delete marker for %s/%s: %v", bucket, object, err)
 			return result, s3err.ErrInternalError
 		}
 		result.versionId = deleteMarkerVersionId
+		result.logTsNs = logTsNs
 		result.deleteMarker = true
 		return result, s3err.ErrNone
 
@@ -173,12 +210,15 @@ func (s3a *S3ApiServer) deleteVersionedObject(r *http.Request, bucket, object, v
 		if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
 			worm, lockErr := s3a.isObjectLockEnabled(bucket)
 			if lockErr == nil {
-				code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false)
+				logTsNs, code, settled := s3a.routedDeleteNullVersion(owner, bucket, object, worm, worm && governanceBypassAllowed, false, nil)
 				if settled {
 					if code != s3err.ErrNone {
 						return result, code
 					}
 					nullDeleted = true
+					// The marker written next goes to the default filer, whose clock
+					// is not the owner's; one key's sequencers come from its owner.
+					result.logTsNs = logTsNs
 				}
 			}
 		}
@@ -288,29 +328,29 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// Fast path: route the delete to the owner filer under its per-path lock;
 	// routedObjectOwner excludes versioned/object-lock buckets.
 	if !deleteHandled && !versioningConfigured {
-		if cond, condOk := buildDeleteCondition(r); condOk {
-			if owner, ownerOk := s3a.routedObjectOwner(bucket, object); ownerOk {
-				resp, err := s3a.routedDelete(owner, bucket, object, cond)
-				switch {
-				case err != nil:
-					glog.Warningf("DeleteObjectHandler: routed delete to %s failed for %s/%s, falling back to lock: %v", owner, bucket, object, err)
-				case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
-					deleteCode, deleteHandled = s3err.ErrPreconditionFailed, true
-				case resp.Error != "":
-					// Non-precondition error: fall back (the lock path handles cases
-					// the raw delete cannot, e.g. a non-empty directory marker).
-					glog.Warningf("DeleteObjectHandler: routed delete to %s returned %q for %s/%s, falling back to lock", owner, resp.Error, bucket, object)
-				default:
-					deleteCode, deleteHandled = s3err.ErrNone, true
-				}
+		if owner, ownerOk := s3a.routedObjectOwner(bucket, object); ownerOk {
+			resp, err := s3a.routedDelete(owner, bucket, object, buildDeleteCondition(r))
+			switch {
+			case err != nil:
+				glog.Warningf("DeleteObjectHandler: routed delete to %s failed for %s/%s, falling back to lock: %v", owner, bucket, object, err)
+			case resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED:
+				deleteCode, deleteHandled = s3err.ErrPreconditionFailed, true
+			case resp.Error != "":
+				// Non-precondition error: fall back (the lock path handles cases
+				// the raw delete cannot, e.g. a non-empty directory marker).
+				glog.Warningf("DeleteObjectHandler: routed delete to %s returned %q for %s/%s, falling back to lock", owner, resp.Error, bucket, object)
+			default:
+				deleteCode, deleteHandled = s3err.ErrNone, true
+				deleteResult.logTsNs = resp.LogTsNs
 			}
 		}
 	}
 	// Versioned/suspended delete with no specific version: route off the lock when
 	// the bucket has an owner. createDeleteMarker routes its own pointer flip; a
 	// delete marker never removes a locked version, so object-lock buckets route
-	// here too. The If-Match precondition was already checked above.
-	if !deleteHandled && versioningConfigured && versionId == "" {
+	// here too. A conditional delete stays on the lock path, which re-checks
+	// If-Match under the lock, so concurrent ones cannot all pass the check above.
+	if !deleteHandled && versioningConfigured && versionId == "" && r.Header.Get(s3_constants.IfMatch) == "" {
 		if owner := s3a.routableWriteOwner(bucket, object); owner != "" {
 			deleteResult, deleteCode = s3a.deleteVersionedObject(r, bucket, object, versionId, versioningState)
 			deleteHandled = true
@@ -322,22 +362,43 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 	// gate the delete on the version's WORM guards, evaluated on the owner — for
 	// governance bypass the retention guard is scoped to COMPLIANCE so the filer
 	// allows a governance-mode delete while still denying compliance and legal
-	// hold, without the gateway reading the version.
+	// hold, without the gateway reading the version. If-Match rides the same
+	// transaction, so concurrent conditional deletes of one version cannot both
+	// pass.
 	if !deleteHandled && versionId != "" {
 		worm, lockErr := s3a.isObjectLockEnabled(bucket)
 		bypass := worm && s3a.evaluateGovernanceBypassRequest(r, bucket, object)
+		ifMatch := buildDeleteCondition(r)
 		if lockErr == nil {
 			if owner := s3a.objectWriteOwner(bucket, object); owner != "" {
 				deleteResult.versionId = versionId
-				if ve, vErr := s3a.getSpecificObjectVersion(bucket, object, versionId); vErr == nil && ve != nil && ve.Extended != nil {
+				ve, vErr := s3a.getSpecificObjectVersion(bucket, object, versionId)
+				if vErr == nil && ve != nil && ve.Extended != nil {
 					if dm, ok := ve.Extended[s3_constants.ExtDeleteMarkerKey]; ok && string(dm) == "true" {
 						deleteResult.deleteMarker = true
 					}
 				}
 				if versionId == "null" {
-					deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false)
+					var marker *filer_pb.Entry
+					var markerErr error
+					if errors.Is(vErr, filer_pb.ErrNotFound) {
+						marker, markerErr = s3a.nullDeleteMarkerEntry(bucket, object)
+					}
+					switch {
+					case markerErr != nil:
+						glog.Errorf("DeleteObjectHandler: failed to look up null delete marker for %s/%s: %v", bucket, object, markerErr)
+						deleteCode, deleteHandled = s3err.ErrInternalError, true
+					case marker != nil:
+						deleteResult.deleteMarker = true
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullMarker(owner, bucket, object, bypass, ifMatch)
+					default:
+						deleteResult.logTsNs, deleteCode, deleteHandled = s3a.routedDeleteNullVersion(owner, bucket, object, worm, bypass, false, ifMatch)
+					}
 				} else {
-					deleteCode, deleteHandled = s3a.routedDeleteSpecificVersion(owner, bucket, object, versionId, worm, bypass, false), true
+					// A version id never changes kind, so a marker read here is
+					// the one deleted; markers carry no WORM guard.
+					deleteResult.logTsNs, deleteCode = s3a.routedDeleteSpecificVersion(owner, bucket, object, versionId, worm && !deleteResult.deleteMarker, bypass, false, ifMatch)
+					deleteHandled = true
 				}
 			}
 		}
@@ -375,6 +436,7 @@ func (s3a *S3ApiServer) DeleteObjectHandler(w http.ResponseWriter, r *http.Reque
 		s3err.WriteErrorResponse(w, r, deleteCode)
 		return
 	}
+	s3a.publishObjectEvent(r, removedEvent(bucket, object, versionId, deleteResult))
 
 	if deleteResult.versionId != "" {
 		w.Header().Set("x-amz-version-id", deleteResult.versionId)
@@ -436,9 +498,20 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 	bucket, _ := s3_constants.GetBucketAndObject(r)
 	glog.V(3).Infof("DeleteMultipleObjectsHandler %s", bucket)
 
-	deleteXMLBytes, err := io.ReadAll(r.Body)
+	bodyChecksum, errCode := parseRequestBodyChecksum(r)
+	if errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
+		return
+	}
+
+	deleteXMLBytes, err := readRequestBody(r, s3_constants.GetRequestBodyLimitFromContext(r, iamRequestBodyLimit))
 	if err != nil {
-		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
+		s3err.WriteErrorResponse(w, r, requestBodyErrorCode(err, s3err.ErrInternalError))
+		return
+	}
+
+	if errCode := bodyChecksum.verify(deleteXMLBytes); errCode != s3err.ErrNone {
+		s3err.WriteErrorResponse(w, r, errCode)
 		return
 	}
 
@@ -487,6 +560,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 	// picks how many keys there are, so the whole batch shares one allowance.
 	r = r.WithContext(withFilerRetryBudget(r.Context(), filerRetryRequestBudget))
 
+	var events []s3notification.Event
 	err = s3a.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 		// delete file entries
 		for _, object := range deleteObjects.Objects {
@@ -565,6 +639,7 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 			}
 
 			deletedCount++
+			events = append(events, removedEvent(bucket, key, object.VersionId, deleteResult))
 			if !deleteObjects.Quiet {
 				deletedObject := ObjectIdentifier{
 					Key:       object.Key,
@@ -595,6 +670,9 @@ func (s3a *S3ApiServer) DeleteMultipleObjectsHandler(w http.ResponseWriter, r *h
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
 		return
 	}
+
+	// One wait covers every key's events.
+	s3a.publishObjectEvent(r, events...)
 
 	deleteResp := DeleteObjectsResponse{}
 	if !deleteObjects.Quiet {

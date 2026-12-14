@@ -3,6 +3,7 @@ package s3api
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -10,7 +11,6 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/textproto"
-	"sync"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
@@ -46,66 +46,22 @@ func canStreamCopyChunk(chunk *filer_pb.FileChunk) bool {
 	return true
 }
 
-// streamCopyChunkRange copies size bytes starting at offset from srcUrl to
+// streamCopyChunkRange copies size bytes starting at offset from the first of
+// srcUrls (one per source replica) that serves the chunk to
 // the destination volume identified by assignResult, using io.Pipe to avoid
-// buffering the chunk in memory. The destination volume server expects the
-// same multipart wire format that operation.upload_content writes — see
-// upload_content.go for the canonical version; we mirror its part headers
-// here so the volume's needle.parseUpload accepts the request.
-//
-// isFullChunk is the load-bearing distinction:
-//
-//   - false (partial range): a Range header is sent to the source volume,
-//     which serves the requested byte range. For compressed chunks the
-//     volume internally decompresses to satisfy the range, then returns
-//     raw bytes (no Content-Encoding); we forward those raw bytes.
-//   - true (full chunk): we ask the source volume to send compressed
-//     bytes via Accept-Encoding: gzip, bypass Go's auto-decompression on
-//     resp.Body, and forward whatever wire bytes arrived to the
-//     destination. When the chunk is stored gzipped that means we never
-//     decompress on either the source-volume or s3-server side; the
-//     destination receives gzipped bytes and stores them as-is.
-//
-// For the Harbor-style assemble repro (where each UploadPartCopy range
-// matches a source chunk boundary), the full-chunk path eliminates the
-// "bytes.growSlice from util.DecompressData" cost that dominates the
-// volume-side heap profile after the s3-side fixes.
-//
-// The destination's Content-Encoding header is set from the source's
-// response Content-Encoding only — never from a caller-supplied hint.
-// Trusting a hint that disagrees with the wire bytes (e.g. caller says
-// "compressed" but the volume returned raw bytes for a partial range)
-// would label raw bytes as gzip and corrupt reads on the destination.
-//
-// digestWriter, when non-nil, receives the plaintext bytes as they are
-// forwarded so the caller can derive the destination chunk's ETag. It is
-// not fed when the wire bytes are gzip — only possible on the full-chunk
-// pass-through, whose logical content still matches the source chunk's
-// own ETag and needs no recomputation.
+// buffering the chunk in memory.
 func (s3a *S3ApiServer) streamCopyChunkRange(
 	ctx context.Context,
-	srcUrl, srcFileId string,
+	srcUrls []string, srcFileId string,
 	offset, size int64,
 	isFullChunk bool,
 	assignResult *filer_pb.AssignVolumeResponse,
 	digestWriter io.Writer,
+	objectPath string,
 ) error {
-	// Range header takes int64, but mirror the int32 bound from
-	// downloadChunkData so the two paths reject the same inputs.
 	if size > int64(math.MaxInt32) {
 		return fmt.Errorf("chunk size %d exceeds maximum int32 size", size)
 	}
-	// Child context so a terminal error here unblocks both legs
-	// immediately. Without this, a failed POST closes pipeReader
-	// (which only fails the producer's writes), but the source GET's  //codespell:ignore
-	// read loop would keep draining srcResp.Body in the background
-	// until EOF — wasting source-volume bandwidth and CPU on a copy
-	// that's already failed. Cancelling streamCtx tears down both the
-	// source GET and the destination POST when this function returns.
-	// The watch abandons the copy once it stops making progress: no byte
-	// read from the source and sent for UploadStallTimeout, or no answer
-	// from the destination within GatewayUploadResponseTimeout once the body
-	// is sent. A copy that is slow but moving is never cut off.
 	watchCtx, watch := operation.NewProgressWatch(ctx, operation.UploadStallTimeout, operation.GatewayUploadResponseTimeout)
 	defer watch.Stop()
 	streamCtx, cancel := context.WithCancel(watchCtx)
@@ -115,55 +71,19 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 		dstUrl += "?fsync=true"
 	}
 	dstJwt := security.EncodedJwt(assignResult.Auth)
-	srcJwt := filer.JwtForVolumeServer(srcFileId)
+	srcJwt := string(filer.JwtForVolumeServer(srcFileId))
 
-	// Source GET: built directly (not through ReadUrlAsStream) because that
-	// helper auto-decompresses gzipped responses, which would defeat the
-	// whole-chunk pass-through optimization. We want the wire bytes.
-	srcReq, err := http.NewRequestWithContext(streamCtx, http.MethodGet, srcUrl, nil)
-	if err != nil {
-		return fmt.Errorf("create source GET: %w", err)
-	}
-	if srcJwt != "" {
-		srcReq.Header.Set("Authorization", security.BearerPrefix+srcJwt)
-	}
-	if isFullChunk {
-		// Manually setting Accept-Encoding tells Go's http.Transport that
-		// the user wants raw bytes back — Go's automatic decompression is
-		// only applied when it adds the header itself. The server may or
-		// may not actually gzip; the response Content-Encoding header is
-		// authoritative.
-		srcReq.Header.Set("Accept-Encoding", "gzip")
-	} else {
-		srcReq.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
-	}
-
-	srcResp, err := util_http.GetGlobalHttpClient().Do(srcReq)
+	srcResp, srcUrl, err := openCopySource(streamCtx, srcUrls, srcJwt, offset, size, isFullChunk)
 	if err != nil {
 		if stalled := operation.StalledCause(watchCtx); stalled != nil {
-			err = stalled
+			return fmt.Errorf("source GET %v: %w", srcUrls, stalled)
 		}
-		return copySourceFailure(fmt.Errorf("source GET: %w", err))
+		return err
 	}
-	// CloseResponse drains and closes resp.Body for keepalive.
 	defer util_http.CloseResponse(srcResp)
 
-	if srcResp.StatusCode >= 400 {
-		return &copySourceError{statusCode: srcResp.StatusCode, err: fmt.Errorf("source GET %s: %s", srcUrl, srcResp.Status)}
-	}
-	// Records a failed read of the source, so a failed POST can tell a source
-	// that stopped sending from a destination that stopped taking.
-	source := &recordingReader{r: srcResp.Body}
-
-	// What's actually on the wire — trust this over caller hints. For range
-	// fetches the volume always returns raw bytes (no Content-Encoding); for
-	// full-chunk fetches it depends on whether the chunk is stored gzipped.
 	bodyIsGzipped := srcResp.Header.Get("Content-Encoding") == "gzip"
 
-	// io.Pipe gives us a synchronous handoff: the producer goroutine builds
-	// the multipart body, the consumer (HTTP transport) reads it. Writes
-	// block until reads consume them, so the in-flight footprint is the
-	// pipe's hand-off buffer — not the chunk size.
 	pipeReader, pipeWriter := io.Pipe()
 	mw := multipart.NewWriter(pipeWriter)
 	contentType := mw.FormDataContentType()
@@ -176,13 +96,6 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 		h.Set("Content-Encoding", "gzip")
 	}
 
-	// The destination must learn the upload's size up front. A volume
-	// server admits uploads against a byte budget and, for a chunked POST
-	// whose size it cannot know, reserves the per-request ceiling
-	// (256 MiB) instead of the real size; a few streamed copies then fill
-	// the whole budget and the rest wait until they time out. The body is
-	// the multipart framing plus the wire bytes the source announced, so
-	// measure the framing through a scratch writer on the same boundary.
 	var contentLength int64 = -1
 	if srcResp.ContentLength >= 0 {
 		var framing bytes.Buffer
@@ -202,12 +115,12 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 		contentLength = int64(framing.Len()) + srcResp.ContentLength
 	}
 
+	// A failed POST says nothing of which leg broke; the source's own read
+	// error does. Only a destination failure is worth another volume.
+	srcBody := &copySourceReader{ctx: streamCtx, r: srcResp.Body}
 	producerDone := make(chan struct{})
 	go func() {
 		defer close(producerDone)
-		// CloseWithError on the writer end propagates the failure to the
-		// HTTP transport reading from pipeReader, which then aborts the
-		// POST. Plain Close (with err==nil) sends EOF normally.
 		var producerErr error
 		defer func() {
 			pipeWriter.CloseWithError(producerErr)
@@ -219,9 +132,9 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 			return
 		}
 
-		src := io.Reader(source)
+		src := io.Reader(srcBody)
 		if digestWriter != nil && !bodyIsGzipped {
-			src = io.TeeReader(source, digestWriter)
+			src = io.TeeReader(srcBody, digestWriter)
 		}
 		if _, err := io.Copy(fw, src); err != nil {
 			if shouldLogStreamError(err) {
@@ -241,82 +154,114 @@ func (s3a *S3ApiServer) streamCopyChunkRange(
 	req, err := http.NewRequestWithContext(watch.Trace(streamCtx), http.MethodPost, dstUrl, io.NopCloser(watch.Body(pipeReader)))
 	if err != nil {
 		pipeReader.CloseWithError(err)
+		cancel()
+		<-producerDone
 		return fmt.Errorf("create POST request: %w", err)
 	}
 	req.Header.Set("Content-Type", contentType)
 	if contentLength >= 0 {
-		// With ContentLength set the transport sends a Content-Length
-		// header and fails the request if the producer delivers a
-		// different number of bytes, so a truncated source read cannot
-		// commit a short chunk.
 		req.ContentLength = contentLength
+	}
+	for k, v := range contentLocationPairMap(objectPath) {
+		req.Header.Set(k, v)
 	}
 	if dstJwt != "" {
 		req.Header.Set("Authorization", security.BearerPrefix+string(dstJwt))
 	}
 
-	// No response-header timeout: the watch bounds the wait for an answer
-	// while the destination acknowledges nothing.
 	client, err := operation.WatchedHttpClient()
 	if err != nil {
 		pipeReader.CloseWithError(err)
+		cancel()
+		<-producerDone
 		return fmt.Errorf("POST client: %w", err)
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		// Closing the reader unblocks the producer if it was still mid-write;
-		// the deferred cancel above also stops any in-flight source read.
 		pipeReader.CloseWithError(err)
 		cancel()
 		<-producerDone
 		if stalled := operation.StalledCause(watchCtx); stalled != nil {
 			err = stalled
 		}
-		if readErr := source.err(); readErr != nil {
-			return copySourceFailure(fmt.Errorf("source read: %w", err))
+		if srcBody.err != nil {
+			return fmt.Errorf("read %s: %w", srcUrl, srcBody.err)
 		}
-		return operation.NewUploadStatusError(0, fmt.Errorf("POST: %w", err))
+		return &copyUploadError{err: operation.NewUploadStatusError(0, fmt.Errorf("POST: %w", err))}
 	}
 	watch.Responded()
 	defer util_http.CloseResponse(resp)
 
 	if resp.StatusCode >= 400 {
-		// The body names the replica a replicated write failed on.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-		return operation.NewUploadStatusError(resp.StatusCode, fmt.Errorf("POST %s: %s: %s", dstUrl, resp.Status, bytes.TrimSpace(body)))
+		return &copyUploadError{
+			status:  resp.StatusCode,
+			outcome: resp.Header.Get(util_http.WriteOutcomeHeader),
+			err:     operation.NewUploadStatusError(resp.StatusCode, fmt.Errorf("POST %s: %s: %s", dstUrl, resp.Status, bytes.TrimSpace(body))),
+		}
 	}
 	return nil
 }
 
+// openCopySource opens the source chunk on the first replica that serves it and
+// returns the response with the URL it came from.
+func openCopySource(ctx context.Context, srcUrls []string, srcJwt string, offset, size int64, isFullChunk bool) (*http.Response, string, error) {
+	if len(srcUrls) == 0 {
+		return nil, "", fmt.Errorf("source GET: no source location")
+	}
+	var errs []error
+	for _, srcUrl := range srcUrls {
+		srcReq, err := http.NewRequestWithContext(ctx, http.MethodGet, srcUrl, nil)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("create source GET: %w", err))
+			continue
+		}
+		if srcJwt != "" {
+			srcReq.Header.Set("Authorization", security.BearerPrefix+srcJwt)
+		}
+		if isFullChunk {
+			srcReq.Header.Set("Accept-Encoding", "gzip")
+		} else {
+			srcReq.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+size-1))
+		}
+
+		srcResp, err := util_http.GetGlobalHttpClient().Do(srcReq)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("source GET: %w", err))
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
+		if srcResp.StatusCode >= 400 {
+			util_http.CloseResponse(srcResp)
+			errs = append(errs, fmt.Errorf("source GET %s: %s", srcUrl, srcResp.Status))
+			continue
+		}
+		if srcResp.Header.Get("Content-Encoding") == "" && srcResp.ContentLength >= 0 && srcResp.ContentLength < size {
+			util_http.CloseResponse(srcResp)
+			errs = append(errs, fmt.Errorf("source GET %s: %d of %d bytes", srcUrl, srcResp.ContentLength, size))
+			continue
+		}
+		return srcResp, srcUrl, nil
+	}
+	return nil, "", errors.Join(errs...)
+}
+
 func shouldLogStreamError(err error) bool {
-	// io.ErrClosedPipe shows up when the HTTP transport closed pipeReader
-	// after the POST failed; the underlying error is reported via the POST
-	// path, no need to log twice.
 	return err != nil && err != io.ErrClosedPipe
 }
 
-// recordingReader passes reads through and keeps the first error other than
-// io.EOF.
-type recordingReader struct {
-	r       io.Reader
-	mu      sync.Mutex
-	readErr error
+type copySourceReader struct {
+	ctx context.Context
+	r   io.Reader
+	err error
 }
 
-func (r *recordingReader) Read(p []byte) (int, error) {
-	n, err := r.r.Read(p)
-	if err != nil && err != io.EOF {
-		r.mu.Lock()
-		if r.readErr == nil {
-			r.readErr = err
-		}
-		r.mu.Unlock()
+func (s *copySourceReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && err != io.EOF && s.err == nil && s.ctx.Err() == nil {
+		s.err = err
 	}
 	return n, err
-}
-
-func (r *recordingReader) err() error {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.readErr
 }

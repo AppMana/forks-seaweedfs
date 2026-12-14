@@ -9,7 +9,7 @@ import (
 
 func TestCacheMigrateCommandCopiesLegacyCache(t *testing.T) {
 	source, target := t.TempDir(), t.TempDir()
-	legacy := chunk_cache.NewTieredChunkCache(0, source, 8, 1<<20)
+	legacy := chunk_cache.NewTieredChunkCache(0, source, 8, 1<<20, nil)
 	const id = "42,0100000002"
 	payload := bytes.Repeat([]byte("old cache"), 200000)
 	legacy.SetChunk(id, payload)

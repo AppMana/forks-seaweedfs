@@ -73,7 +73,7 @@ func TestReachableFirstKeepsUnansweringHostLastOverLoad(t *testing.T) {
 	urls := []string{"http://a:8080/3,x", "http://b:8080/3,x"}
 	recordReadCost("a:8080", time.Millisecond, 8<<20)
 	recordReadCost("b:8080", time.Second, 8<<20)
-	recordUnreachable("a:8080")
+	recordUnreachable("a:8080", nil)
 	assertOrder(t, ReachableFirst(urls), urls[1], urls[0])
 }
 

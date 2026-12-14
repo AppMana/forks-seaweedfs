@@ -15,7 +15,7 @@ import (
 // and must cache again once the directory can be recreated.
 func TestCacheSurvivesItsDirectoryBeingRemoved(t *testing.T) {
 	dir := t.TempDir()
-	cache := NewTieredChunkCache(2, dir, 64, 1024)
+	cache := NewTieredChunkCache(2, dir, 64, 1024, nil)
 	defer cache.Shutdown()
 
 	chunk := func(i int) (string, []byte) {

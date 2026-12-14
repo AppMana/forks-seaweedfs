@@ -1,12 +1,12 @@
 package filersink
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"math"
 	"sort"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -15,6 +15,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/wdclient"
 
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/proto"
 
 	"github.com/seaweedfs/seaweedfs/weed/security"
 
@@ -64,6 +65,7 @@ type FilerSink struct {
 	activeTransfers   sync.Map // chunkFileId -> *ChunkTransferStatus
 	uploader          *operation.Uploader
 	jwtForFiler       security.FilerJwtProvider
+	filerTokenSource  security.FilerTokenSource
 	// lastServedFileId is the most recent chunk the source did serve, the probe
 	// sourceStillServesChunks re-checks before writing an entry off.
 	lastServedFileId atomic.Pointer[string]
@@ -114,6 +116,25 @@ func (fs *FilerSink) SetSourceFiler(s *source.FilerSource) {
 	fs.filerSource = s
 }
 
+// TargetFiler names the filer this sink writes into.
+func (fs *FilerSink) TargetFiler() string {
+	return fs.grpcAddress
+}
+
+// TargetDigest returns the digest the target filer reports, empty for a
+// filer that predates the setting.
+func (fs *FilerSink) TargetDigest() (digest string, err error) {
+	err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+		resp, err := client.GetFilerConfiguration(context.Background(), &filer_pb.GetFilerConfigurationRequest{})
+		if err != nil {
+			return err
+		}
+		digest = resp.Digest
+		return nil
+	})
+	return
+}
+
 // SetUploader sets a custom uploader for this sink, used when the target
 // cluster requires different TLS certificates than the global config.
 // Must be called during initialization, before any replication goroutines
@@ -126,6 +147,12 @@ func (fs *FilerSink) SetUploader(uploader *operation.Uploader) {
 // Must be called during initialization, before any replication goroutines start.
 func (fs *FilerSink) SetFilerJwtProvider(provider security.FilerJwtProvider) {
 	fs.jwtForFiler = provider
+}
+
+// SetFilerTokenSource sets the per-RPC gRPC credential source for this filer.
+// It is resolved again for every RPC attempt, including reconnects.
+func (fs *FilerSink) SetFilerTokenSource(source security.FilerTokenSource) {
+	fs.filerTokenSource = source
 }
 
 func (fs *FilerSink) getUploader() (*operation.Uploader, error) {
@@ -269,10 +296,7 @@ func (fs *FilerSink) entryMissing(key string) (bool, error) {
 		if lookupErr == nil {
 			return nil
 		}
-		// The string check is a deliberate compatibility fallback: a cross-cluster
-		// gRPC error often arrives as a plain status string that no longer wraps the
-		// filer_pb.ErrNotFound sentinel, so errors.Is alone would miss it.
-		if errors.Is(lookupErr, filer_pb.ErrNotFound) || strings.Contains(lookupErr.Error(), filer_pb.ErrNotFound.Error()) {
+		if isEntryNotFound(lookupErr) {
 			missing = true
 			return nil
 		}
@@ -281,7 +305,25 @@ func (fs *FilerSink) entryMissing(key string) (bool, error) {
 	return missing, err
 }
 
+// isEntryNotFound reports a lookup not-found. filer_pb.LookupEntry already maps
+// every miss, plain-text ones included, to the sentinel; the same text on any
+// other status is a failed read.
+func isEntryNotFound(err error) bool {
+	return errors.Is(err, filer_pb.ErrNotFound)
+}
+
 func (fs *FilerSink) CreateEntry(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return fs.createEntry(key, entry, signatures, true)
+}
+
+// CreateEntryLatest writes an entry the caller already resolved as the current
+// source state, so the stale-replay check against the key's own source path
+// does not apply.
+func (fs *FilerSink) CreateEntryLatest(key string, entry *filer_pb.Entry, signatures []int32) error {
+	return fs.createEntry(key, entry, signatures, false)
+}
+
+func (fs *FilerSink) createEntry(key string, entry *filer_pb.Entry, signatures []int32, checkSourceVersion bool) error {
 
 	return fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
@@ -294,7 +336,14 @@ func (fs *FilerSink) CreateEntry(key string, entry *filer_pb.Entry, signatures [
 		}
 		// glog.V(1).Infof("lookup: %v", lookupRequest)
 		if resp, err := filer_pb.LookupEntry(context.Background(), client, lookupRequest); err == nil {
-			if destinationSatisfiesSource(resp.Entry, entry) {
+			// A resolved-latest write carries the caller's pick of the current
+			// version, which can be older than the destination copy it replaces
+			// (the deleted latest) — only provably identical content skips it.
+			skip := destinationHoldsContent(resp.Entry, entry)
+			if checkSourceVersion {
+				skip = destinationSatisfiesSource(resp.Entry, entry)
+			}
+			if skip {
 				glog.V(3).Infof("skip overwriting %s", key)
 				return nil
 			}
@@ -307,16 +356,18 @@ func (fs *FilerSink) CreateEntry(key string, entry *filer_pb.Entry, signatures [
 		// arrival — skip before any read. When the source holds a newer live
 		// version, replicate it directly: the superseding event may never be
 		// delivered to this sink.
-		if live, movedOn := fs.sourceVersion(key, entry); movedOn {
-			if live == nil {
-				glog.Warningf("skip stale entry %s, source superseded before replicate", key)
-				return nil
+		if checkSourceVersion {
+			if live, movedOn := fs.sourceVersion(key, entry); movedOn {
+				if live == nil {
+					glog.Warningf("skip stale entry %s, source superseded before replicate", key)
+					return nil
+				}
+				glog.Warningf("entry %s superseded before replicate; syncing live version", key)
+				entry = live
 			}
-			glog.Warningf("entry %s superseded before replicate; syncing live version", key)
-			entry = live
 		}
 
-		replicatedChunks, err := fs.replicateChunks(context.Background(), entry.GetChunks(), key, getEntryMtimeNs(entry), "")
+		replicatedChunks, err := fs.replicateChunks(context.Background(), entry.GetChunks(), key, entry, "")
 
 		if err != nil {
 			// don't swallow: committing mismatched bytes would propagate corruption
@@ -359,27 +410,32 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 
 	// read existing entry
 	var existingEntry *filer_pb.Entry
-	err = fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
+	err = util.RetryOnError("lookup "+key, func(err error) bool { return !isEntryNotFound(err) }, func() error {
+		return fs.WithFilerClient(false, func(client filer_pb.SeaweedFilerClient) error {
 
-		request := &filer_pb.LookupDirectoryEntryRequest{
-			Directory: dir,
-			Name:      name,
-		}
+			request := &filer_pb.LookupDirectoryEntryRequest{
+				Directory: dir,
+				Name:      name,
+			}
 
-		glog.V(4).Infof("lookup entry: %v", request)
-		resp, err := filer_pb.LookupEntry(context.Background(), client, request)
-		if err != nil {
-			glog.V(0).Infof("lookup %s: %v", key, err)
-			return err
-		}
+			glog.V(4).Infof("lookup entry: %v", request)
+			resp, err := filer_pb.LookupEntry(context.Background(), client, request)
+			if err != nil {
+				glog.V(0).Infof("lookup %s: %v", key, err)
+				return err
+			}
 
-		existingEntry = resp.Entry
+			existingEntry = resp.Entry
 
-		return nil
+			return nil
+		})
 	})
 
 	if err != nil {
-		return false, fmt.Errorf("lookup %s: %w", key, err)
+		// Only a real not-found lets the caller delete and recreate the key; any
+		// other lookup error must be retried, or a transient failure would wipe
+		// a directory with everything under it.
+		return !isEntryNotFound(err), fmt.Errorf("lookup %s: %w", key, err)
 	}
 
 	glog.V(4).Infof("entry %s: old %q new %q existing %q", key, oldEntry.GetName(), newEntry.GetName(), existingEntry.GetName())
@@ -397,11 +453,14 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 			}
 			glog.Warningf("entry %s superseded before replicate; syncing live version", targetKey)
 			newEntry = live
-			// The replayed oldEntry predates the live version, so an
-			// incremental diff could resolve manifests the overwrite already
-			// vacuumed; repair from the live snapshot instead.
-			if action = chooseUpdateAction(existingEntry, oldEntry, newEntry); action == updateNormal {
-				action = updateRepair
+			// The live snapshot is the source's current state, not a replay:
+			// a newer destination mtime does not make it stale, and the
+			// replayed oldEntry predates it, so an incremental diff could
+			// resolve manifests the overwrite already vacuumed. Repair from
+			// the snapshot unless the destination already holds it.
+			action = updateRepair
+			if destinationHoldsContent(existingEntry, live) {
+				action = updateSkip
 			}
 		}
 	}
@@ -414,7 +473,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 	case updateRepair:
 		glog.Warningf("repair %s: destination diverged from source (dst %d chunks, src %d chunks); re-replicating full source content",
 			key, len(existingEntry.GetChunks()), len(newEntry.GetChunks()))
-		replicatedChunks, err := fs.replicateChunks(context.Background(), newEntry.GetChunks(), targetKey, getEntryMtimeNs(newEntry), "")
+		replicatedChunks, err := fs.replicateChunks(context.Background(), newEntry.GetChunks(), targetKey, newEntry, "")
 		if err != nil {
 			if errors.Is(err, errChunkSizeMismatch) {
 				return true, fs.onCorruptChunk(targetKey, newEntry, err)
@@ -442,7 +501,7 @@ func (fs *FilerSink) UpdateEntry(key string, oldEntry *filer_pb.Entry, newParent
 		}
 
 		// replicate the chunks that are new in the source
-		replicatedChunks, err := fs.replicateChunks(context.Background(), newChunks, targetKey, getEntryMtimeNs(newEntry), "")
+		replicatedChunks, err := fs.replicateChunks(context.Background(), newChunks, targetKey, newEntry, "")
 		if err != nil {
 			if errors.Is(err, errChunkSizeMismatch) {
 				return true, fs.onCorruptChunk(targetKey, newEntry, err)
@@ -548,20 +607,25 @@ func (fs *FilerSink) onReplicateChunkError(key string, entry *filer_pb.Entry, er
 
 // sourceVersion returns the source's live entry for targetPath and whether it
 // moved past the replayed version: gone (live == nil), strictly newer, or
-// rewritten in place so it no longer references the same chunks — the last is
-// invisible to the mtime check. A live entry older than the replayed version
-// proves nothing about it, and neither does a failed lookup.
+// rewritten so it no longer references the same chunks — the last is invisible
+// to the mtime check, and holds whatever mtime the rewrite was stamped with,
+// since timestamp-preserving writers make a newer version read older. A failed
+// lookup proves nothing, and neither does a live entry committed before the
+// replayed version: the lookup lags the event, as when a peer filer's event
+// reaches subscribers before the local store applies it.
 func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (live *filer_pb.Entry, movedOn bool) {
 	sourcePath, ok := fs.targetPathToSourcePath(targetPath)
 	if !ok {
 		return nil, false
 	}
-	replayedMtimeNs := getEntryMtimeNs(entry)
 	live, lookupErr := fs.sourceEntry(sourcePath)
-	if sourceSupersedes(sourcePath, live, lookupErr, replayedMtimeNs) {
+	if lookupErr == nil && live != nil && committedBefore(live, entry) {
+		return nil, false
+	}
+	if sourceSupersedes(sourcePath, live, lookupErr, getEntryMtimeNs(entry)) {
 		return live, true
 	}
-	if lookupErr != nil || live == nil || replayedMtimeNs <= 0 || getEntryMtimeNs(live) < replayedMtimeNs {
+	if lookupErr != nil || live == nil {
 		return nil, false
 	}
 	liveIds := chunkFileIds(live.GetChunks())
@@ -575,6 +639,13 @@ func (fs *FilerSink) sourceVersion(targetPath string, entry *filer_pb.Entry) (li
 		}
 	}
 	return nil, false
+}
+
+// committedBefore reports whether the source committed live before replayed.
+// Both stamps come from the source's meta log, so they order versions that
+// mtime cannot; an unstamped live entry predates a stamped replay.
+func committedBefore(live, replayed *filer_pb.Entry) bool {
+	return replayed.GetCommitTsNs() > 0 && live.GetCommitTsNs() < replayed.GetCommitTsNs()
 }
 
 // sourceMovedOn reports whether the live source entry moved past the replayed
@@ -646,6 +717,77 @@ func chooseUpdateAction(existing, oldEntry, incoming *filer_pb.Entry) updateActi
 	return updateNormal
 }
 
+// destinationHoldsContent reports whether the destination already holds exactly
+// the resolved entry for a CreateEntryLatest write, where a newer destination
+// mtime proves nothing: the resolved version may be older than the copy it
+// replaces. Skip only when the writable metadata already matches and the content
+// is identical — chunk provenance, or an equal ETag over full byte coverage.
+func destinationHoldsContent(existing, reference *filer_pb.Entry) bool {
+	if existing == nil {
+		return false
+	}
+	// A skip keeps the destination's stored metadata, so identical bytes are not
+	// enough: the resolved version's writable attributes and extended entries
+	// must already match what the write would install, or a stale tag/version id
+	// survives under equal content.
+	if !sameWritableMetadata(existing, reference) {
+		return false
+	}
+	if destinationMatchesReference(existing, reference) {
+		return true
+	}
+	return sameInlineContent(existing, reference) &&
+		coversReference(existing, reference) &&
+		filer.ETag(existing) == filer.ETag(reference)
+}
+
+// sameWritableMetadata reports whether the destination already stores the metadata
+// the resolved write would install. Inode and creation time are filer-assigned or
+// preserved across rewrites — comparing them would re-replicate forever on fields
+// a write can never change — so only the writable fields decide.
+func sameWritableMetadata(existing, reference *filer_pb.Entry) bool {
+	exAttr, refAttr := normalizedAttributes(existing.GetAttributes()), normalizedAttributes(reference.GetAttributes())
+	if exAttr != nil && refAttr.GetTtlSec() == 0 {
+		// a TTL-less write inherits the destination's storage-rule TTL, so the
+		// stored value is one a rewrite reproduces, not one it would change
+		exAttr.TtlSec = 0
+	}
+	if !proto.Equal(exAttr, refAttr) {
+		return false
+	}
+	ex, ref := existing.GetExtended(), reference.GetExtended()
+	if len(ex) != len(ref) {
+		return false
+	}
+	for k, v := range ex {
+		refValue, found := ref[k]
+		if !found || !bytes.Equal(v, refValue) {
+			return false
+		}
+	}
+	return true
+}
+
+// normalizedAttributes masks the fields the destination filer assigns or preserves
+// on write and applies the store's zero-value defaults (access/change time fall
+// back to mtime), so the comparison covers only fields a rewrite controls.
+func normalizedAttributes(attr *filer_pb.FuseAttributes) *filer_pb.FuseAttributes {
+	if attr == nil {
+		return nil
+	}
+	a := proto.Clone(attr).(*filer_pb.FuseAttributes)
+	a.Inode = 0
+	a.Crtime = 0
+	a.CrtimeNs = 0
+	if a.Atime == 0 && a.AtimeNs == 0 {
+		a.Atime, a.AtimeNs = a.Mtime, a.MtimeNs
+	}
+	if a.Ctime == 0 {
+		a.Ctime, a.CtimeNs = a.Mtime, a.MtimeNs
+	}
+	return a
+}
+
 // destinationSatisfiesSource reports whether an existing destination entry already
 // satisfies the incoming source entry, so CreateEntry can skip the write. Coverage
 // is checked first: a chunk-truncated destination (covering fewer bytes than the
@@ -662,6 +804,9 @@ func destinationSatisfiesSource(existing, incoming *filer_pb.Entry) bool {
 		return true // destination strictly newer: incoming is older → keep destination
 	}
 	if !destinationMatchesReference(existing, incoming) {
+		if !sameInlineContent(existing, incoming) {
+			return false // equal chunk lists hide nothing: the inline bytes differ
+		}
 		if !coversReference(existing, incoming) {
 			return false // missing a byte range the source covers (truncated/gapped)
 		}
@@ -701,7 +846,27 @@ func destinationMatchesReference(existing, reference *filer_pb.Entry) bool {
 			return false
 		}
 	}
-	return true
+	// Identical chunk lists say nothing about content stored outside them:
+	// a chunk-less entry keeps its bytes in Content, a remote-only entry in the
+	// object RemoteEntry points at. Both must compare equal to claim a match.
+	return sameInlineContent(existing, reference)
+}
+
+// sameInlineContent reports whether two entries carry the same out-of-chunk
+// content — inline bytes, or the same remote object — so a destination can be
+// trusted to hold the reference's bytes when the chunk comparison is done.
+func sameInlineContent(a, b *filer_pb.Entry) bool {
+	ra, rb := a.GetRemoteEntry(), b.GetRemoteEntry()
+	if (ra == nil) != (rb == nil) {
+		return false
+	}
+	if ra != nil && (ra.StorageName != rb.StorageName ||
+		ra.RemoteETag != rb.RemoteETag ||
+		ra.RemoteMtime != rb.RemoteMtime ||
+		ra.RemoteSize != rb.RemoteSize) {
+		return false
+	}
+	return bytes.Equal(a.GetContent(), b.GetContent())
 }
 
 // hasStaleBackupChunk reports whether existing holds a chunk that this backup
@@ -717,13 +882,13 @@ func hasStaleBackupChunk(existing, reference *filer_pb.Entry) bool {
 	}
 	refFids := make(map[string]bool, len(reference.GetChunks()))
 	for _, c := range reference.GetChunks() {
-		refFids[c.GetFileIdString()] = true
+		refFids[filer.ChunkIdentity(c.GetFileIdString())] = true
 	}
 	for _, c := range existing.GetChunks() {
 		if c.SourceFileId == "" {
 			continue // not backup-written → do not judge staleness
 		}
-		if !refFids[c.SourceFileId] {
+		if !refFids[filer.ChunkIdentity(c.SourceFileId)] {
 			return true
 		}
 	}

@@ -47,8 +47,8 @@ func confirmRange(t *testing.T, uploadPipeline *UploadPipeline, startOff, stopOf
 	for startOff < stopOff {
 		end := min(stopOff, (startOff/uploadPipeline.ChunkSize+1)*uploadPipeline.ChunkSize)
 		p := make([]byte, end-startOff)
-		if actual := uploadPipeline.MaybeReadDataAt(p, startOff, 0); actual != end {
-			t.Fatalf("read [%d,%d): coverage ended at %d", startOff, end, actual)
+		if actual, err := uploadPipeline.MaybeReadDataAt(p, startOff, 0); err != nil || actual != end {
+			t.Fatalf("read [%d,%d): coverage ended at %d (err=%v)", startOff, end, actual, err)
 		}
 		for i := startOff; i < end; i += 4 {
 			if got := util.BytesToUint32(p[i-startOff:i-startOff+4]); got != uint32(i) {

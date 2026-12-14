@@ -8,17 +8,18 @@ import (
 	"io"
 	"math"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 
 	"github.com/syndtr/goleveldb/leveldb"
-	leveldb_errors "github.com/syndtr/goleveldb/leveldb/errors"
 	"github.com/syndtr/goleveldb/leveldb/filter"
 	"github.com/syndtr/goleveldb/leveldb/opt"
 	"github.com/syndtr/goleveldb/leveldb/storage"
 	leveldb_util "github.com/syndtr/goleveldb/leveldb/util"
 
 	"github.com/seaweedfs/seaweedfs/weed/filer"
+	"github.com/seaweedfs/seaweedfs/weed/filer/leveldb_handle"
 	"github.com/seaweedfs/seaweedfs/weed/glog"
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	weed_util "github.com/seaweedfs/seaweedfs/weed/util"
@@ -34,10 +35,10 @@ func init() {
 
 type LevelDB3Store struct {
 	dir      string
-	dbs      map[string]*leveldb.DB
+	dbs      map[string]*leveldb_handle.DB
 	dbsLock  sync.RWMutex
 	ReadOnly bool
-	emptyDB  *leveldb.DB
+	emptyDB  *leveldb_handle.DB
 
 	blockCacheSizeMB      int
 	writeBufferSizeMB     int
@@ -121,29 +122,30 @@ func (store *LevelDB3Store) initialize(dir string) (err error) {
 	if loadDbErr != nil {
 		return loadDbErr
 	}
-	store.dbs = make(map[string]*leveldb.DB)
+	store.dbs = make(map[string]*leveldb_handle.DB)
 	store.dbs[DEFAULT] = db
 
 	return
 }
 
-func (store *LevelDB3Store) loadDB(name string) (*leveldb.DB, error) {
+func (store *LevelDB3Store) loadDB(name string) (*leveldb_handle.DB, error) {
 	opts := store.buildOptions(name)
 
 	dbFolder := fmt.Sprintf("%s/%s", store.dir, name)
 	os.MkdirAll(dbFolder, 0755)
-	db, dbErr := leveldb.OpenFile(dbFolder, opts)
-	if leveldb_errors.IsCorrupted(dbErr) {
-		db, dbErr = leveldb.RecoverFile(dbFolder, opts)
-	}
+	db, dbErr := leveldb_handle.OpenFile(dbFolder, opts)
 	if dbErr != nil {
 		glog.Errorf("filer store open dir %s: %v", dbFolder, dbErr)
 		return nil, dbErr
 	}
+	if err := leveldb_handle.CheckKeyHash([]*leveldb_handle.DB{db}, weed_util.DigestIsSha256(), store.ReadOnly); err != nil {
+		db.Close()
+		return nil, err
+	}
 	return db, nil
 }
 
-func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bool) (*leveldb.DB, string, weed_util.FullPath, error) {
+func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bool) (*leveldb_handle.DB, string, weed_util.FullPath, error) {
 
 	store.dbsLock.RLock()
 
@@ -167,9 +169,7 @@ func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bo
 		shortPath = weed_util.FullPath(bucketAndObjectKey[t:])
 	}
 
-	// Dot-prefixed entries directly under /buckets (e.g. .system) are internal
-	// folders, not S3 buckets; keep them in the default DB by full path.
-	if strings.HasPrefix(bucket, ".") {
+	if !isBucketFolder(bucket) {
 		store.dbsLock.RUnlock()
 		return defaultDB, DEFAULT, fullpath, nil
 	}
@@ -194,11 +194,11 @@ func (store *LevelDB3Store) findDB(fullpath weed_util.FullPath, isForChildren bo
 	return db, bucket, shortPath, err
 }
 
-func (store *LevelDB3Store) emptyBucketDB() (*leveldb.DB, error) {
+func (store *LevelDB3Store) emptyBucketDB() (*leveldb_handle.DB, error) {
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
 	if store.emptyDB == nil {
-		db, err := leveldb.Open(storage.NewMemStorage(), nil)
+		db, err := leveldb_handle.Open(storage.NewMemStorage(), nil)
 		if err != nil {
 			return nil, err
 		}
@@ -207,7 +207,15 @@ func (store *LevelDB3Store) emptyBucketDB() (*leveldb.DB, error) {
 	return store.emptyDB, nil
 }
 
-func (store *LevelDB3Store) createDB(bucket string) (*leveldb.DB, error) {
+// Dot-prefixed entries directly under /buckets (e.g. .system) are internal
+// folders, not S3 buckets; they stay in the default DB by full path. A bucket
+// also names a single folder under store.dir, so it cannot hold a separator;
+// "\" is an ordinary name character on Unix and only rejected where it separates.
+func isBucketFolder(bucket string) bool {
+	return !strings.HasPrefix(bucket, ".") && filepath.IsLocal(bucket) && !strings.ContainsAny(bucket, "/"+string(os.PathSeparator))
+}
+
+func (store *LevelDB3Store) createDB(bucket string) (*leveldb_handle.DB, error) {
 
 	store.dbsLock.Lock()
 	defer store.dbsLock.Unlock()
@@ -384,7 +392,11 @@ func (store *LevelDB3Store) DeleteFolderChildren(ctx context.Context, fullpath w
 		}
 		batch.Delete(append(directoryPrefix, []byte(fileName)...))
 	}
+	iterErr := iter.Error()
 	iter.Release()
+	if iterErr != nil {
+		return fmt.Errorf("delete %s : %v", fullpath, iterErr)
+	}
 
 	err = db.Write(batch, writeOptions(ctx))
 
@@ -451,6 +463,9 @@ func (store *LevelDB3Store) ListDirectoryPrefixedEntries(ctx context.Context, di
 			break
 		}
 	}
+	if err == nil {
+		err = iter.Error()
+	}
 	iter.Release()
 
 	return lastFileName, err
@@ -478,7 +493,7 @@ func getNameFromKey(key []byte) string {
 
 // hash directory
 func hashToBytes(dir string) []byte {
-	h := md5.New()
+	h := weed_util.NewMd5()
 	io.WriteString(h, dir)
 	b := h.Sum(nil)
 	return b

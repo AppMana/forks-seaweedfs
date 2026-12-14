@@ -1,7 +1,7 @@
 use clap::Parser;
 use std::ffi::OsString;
 use std::net::UdpSocket;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use crate::security::tls::TlsPolicy;
 
@@ -22,8 +22,21 @@ fn process_env(key: &str) -> Option<OsString> {
 
 /// `std::env::var`'s view of an [`EnvLookup`]: unset and non-UTF-8 both read
 /// as absent, exactly as `std::env::var(key).ok()` does.
+fn parse_common_names(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(String::from)
+        .collect()
+}
+
+/// The value of the WEED_ variable `key`, or `None` when it is unset or empty:
+/// Go's viper ignores an empty variable, so the setting keeps its file value.
 fn env_string(env: EnvLookup<'_>, key: &str) -> Option<String> {
-    env(key).and_then(|value| value.into_string().ok())
+    env(key)
+        .and_then(|value| value.into_string().ok())
+        .filter(|value| !value.is_empty())
 }
 
 /// SeaweedFS Volume Server (Rust implementation)
@@ -138,7 +151,8 @@ pub struct Cli {
     #[arg(long = "concurrentUploadLimitMB", default_value_t = 0)]
     pub concurrent_upload_limit_mb: u32,
 
-    /// Limit total concurrent download size in MB, 0 means unlimited.
+    /// Limit total concurrent download size in MB, 0 means unlimited; reads over
+    /// the limit are sent to a replica unless readMode is local.
     #[arg(long = "concurrentDownloadLimitMB", default_value_t = 0)]
     pub concurrent_download_limit_mb: u32,
 
@@ -165,7 +179,7 @@ pub struct Cli {
 
     /// Maximum numbers of volumes, count[,count]...
     /// If set to zero, the limit will be auto configured as free disk space divided by volume size.
-    #[arg(long = "max", default_value = "8")]
+    #[arg(long = "max", default_value = "10")]
     pub max: String,
 
     /// Comma separated IP addresses having write permission. No limit if empty.
@@ -178,7 +192,7 @@ pub struct Cli {
     pub min_free_space_percent: String,
 
     /// Min free disk space (value<=100 as percentage like 1, other as human readable bytes, like 10GiB).
-    /// Low disk space will mark all volumes as ReadOnly.
+    /// Low disk space will mark all volumes as ReadOnly, until free space is 1% of the disk above the limit.
     #[arg(long = "minFreeSpace", default_value = "")]
     pub min_free_space: String,
 
@@ -305,6 +319,8 @@ pub struct VolumeServerConfig {
     pub ui_enabled: bool,
     pub jwt_signing_key: Vec<u8>,
     pub jwt_signing_expires_seconds: i64,
+    pub jwt_previous_signing_key: Vec<u8>,
+    pub jwt_previous_read_signing_key: Vec<u8>,
     pub jwt_read_signing_key: Vec<u8>,
     pub jwt_read_signing_expires_seconds: i64,
     pub https_cert_file: String,
@@ -321,9 +337,17 @@ pub struct VolumeServerConfig {
     pub grpc_ca_file: String,
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
+    pub grpc_health_check_common_names: Vec<String>,
     pub tls_policy: TlsPolicy,
     /// Path to security.toml — stored for SIGHUP reload.
     pub security_file: String,
+    /// The security.toml the settings came from, for messages that name it.
+    pub security_file_name: String,
+    /// Every JWT key setting, from `SecurityConfig::jwt_keys`, for the strict
+    /// mode check at startup.
+    pub jwt_keys: Vec<(&'static str, Vec<u8>)>,
+    /// The FIPS mode, from the same read of security.toml as `jwt_keys`.
+    pub fips_setting: Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError>,
     /// If true, FetchAndWriteNeedle skips remote S3 endpoint validation
     /// (allows loopback / link-local / metadata hosts).
     pub allow_untrusted_remote_endpoints: bool,
@@ -358,6 +382,27 @@ impl MinFreeSpace {
         match self {
             MinFreeSpace::Percent(pct) => free_bytes as f64 / total_bytes as f64 * 100.0 < *pct,
             MinFreeSpace::Bytes(min) => free_bytes < *min,
+        }
+    }
+
+    /// Go's util.MinFreeSpaceReleaseMarginPercent.
+    pub const RELEASE_MARGIN_PERCENT: u64 = 1;
+
+    /// Mirrors Go's MinFreeSpace.IsLowFrom: a location that was low stays low
+    /// until free space is RELEASE_MARGIN_PERCENT of the disk above the limit.
+    pub fn is_low_from(&self, was_low: bool, free_bytes: u64, total_bytes: u64) -> bool {
+        let low = self.is_low(free_bytes, total_bytes);
+        if !was_low || low {
+            return low;
+        }
+        match self {
+            MinFreeSpace::Percent(pct) => {
+                free_bytes as f64 / total_bytes as f64 * 100.0
+                    < *pct + Self::RELEASE_MARGIN_PERCENT as f64
+            }
+            MinFreeSpace::Bytes(min) => {
+                free_bytes < min.saturating_add(total_bytes / 100 * Self::RELEASE_MARGIN_PERCENT)
+            }
         }
     }
 
@@ -940,6 +985,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
 
     // Parse security config from TOML file
     let sec = parse_security_config_with_env(&cli.security_file, env);
+    let fips_setting = resolve_fips_setting_with_env(&cli.security_file, &sec, env);
 
     // Parse whitelist: merge CLI --whiteList with guard.white_list from security.toml
     let mut white_list: Vec<String> = cli
@@ -996,8 +1042,13 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         debug: cli.debug,
         debug_port: cli.debug_port,
         ui_enabled: sec.jwt_signing_key.is_empty() || sec.access_ui,
+        security_file_name: sec.file_name(),
+        jwt_keys: sec.jwt_keys(),
+        fips_setting,
         jwt_signing_key: sec.jwt_signing_key,
         jwt_signing_expires_seconds: sec.jwt_signing_expires,
+        jwt_previous_signing_key: sec.jwt_previous_signing_key,
+        jwt_previous_read_signing_key: sec.jwt_previous_read_signing_key,
         jwt_read_signing_key: sec.jwt_read_signing_key,
         jwt_read_signing_expires_seconds: sec.jwt_read_signing_expires,
         https_cert_file: sec.https_cert_file,
@@ -1014,6 +1065,7 @@ fn resolve_config_with_env(cli: Cli, env: EnvLookup<'_>) -> VolumeServerConfig {
         grpc_ca_file: sec.grpc_ca_file,
         grpc_allowed_wildcard_domain: sec.grpc_allowed_wildcard_domain,
         grpc_volume_allowed_common_names: sec.grpc_volume_allowed_common_names,
+        grpc_health_check_common_names: sec.grpc_health_check_common_names,
         tls_policy: sec.tls_policy,
         security_file: cli.security_file,
         allow_untrusted_remote_endpoints: cli.allow_untrusted_remote_endpoints,
@@ -1024,11 +1076,19 @@ fn default_volume_dir() -> String {
     std::env::temp_dir().to_string_lossy().into_owned()
 }
 
+/// The WEED_ variable that overrides `setting`, as Go's viper names it:
+/// `jwt.filer_signing.key` is `WEED_JWT_FILER_SIGNING_KEY`.
+fn env_name(setting: &str) -> String {
+    format!("WEED_{}", setting.to_uppercase().replace('.', "_"))
+}
+
 /// Parsed security configuration from security.toml.
 #[derive(Debug, Default)]
 pub struct SecurityConfig {
     pub jwt_signing_key: Vec<u8>,
     pub jwt_signing_expires: i64,
+    pub jwt_previous_signing_key: Vec<u8>,
+    pub jwt_previous_read_signing_key: Vec<u8>,
     pub jwt_read_signing_key: Vec<u8>,
     pub jwt_read_signing_expires: i64,
     pub https_cert_file: String,
@@ -1045,13 +1105,65 @@ pub struct SecurityConfig {
     pub grpc_ca_file: String,
     pub grpc_allowed_wildcard_domain: String,
     pub grpc_volume_allowed_common_names: Vec<String>,
+    pub grpc_health_check_common_names: Vec<String>,
     pub tls_policy: TlsPolicy,
     pub access_ui: bool,
+    /// The file was read; otherwise only defaults and WEED_ overrides are set.
+    pub file_read: bool,
+    /// The file the settings came from, for messages that name it.
+    pub file_used: Option<PathBuf>,
+    /// The `jwt.filer_signing*` keys, by setting. The volume server does not
+    /// use them; they are read so strict mode refuses a short one, as every Go
+    /// process that reads the same security.toml does.
+    pub filer_jwt_keys: Vec<(&'static str, Vec<u8>)>,
     /// IPs from [guard] white_list in security.toml
     pub guard_white_list: Vec<String>,
+    /// `[fips] mode` as the file sets it, read like every other key here;
+    /// `WEED_FIPS_MODE` is applied by `seaweed_common::fips::resolve`.
+    pub fips_mode: Option<String>,
 }
 
-const SECURITY_CONFIG_FILE_NAME: &str = "security.toml";
+impl SecurityConfig {
+    /// Sets the `jwt.filer_signing*` key `setting` to `value`, replacing an
+    /// earlier value as a later line or a WEED_ variable does in Go.
+    fn set_filer_jwt_key(&mut self, setting: &'static str, value: &str) {
+        self.filer_jwt_keys.retain(|(s, _)| *s != setting);
+        self.filer_jwt_keys
+            .push((setting, value.as_bytes().to_vec()));
+    }
+
+    /// Every JWT key setting the file and the WEED_ variables set, in the
+    /// order of `seaweed_common::jwt_keys::JWT_KEY_SETTINGS`; an unset key is
+    /// empty.
+    pub fn jwt_keys(&self) -> Vec<(&'static str, Vec<u8>)> {
+        seaweed_common::jwt_keys::JWT_KEY_SETTINGS
+            .iter()
+            .map(|&setting| {
+                let key = match setting {
+                    "jwt.signing.key" => self.jwt_signing_key.clone(),
+                    "jwt.signing.previous_key" => self.jwt_previous_signing_key.clone(),
+                    "jwt.signing.read.key" => self.jwt_read_signing_key.clone(),
+                    "jwt.signing.read.previous_key" => self.jwt_previous_read_signing_key.clone(),
+                    _ => self
+                        .filer_jwt_keys
+                        .iter()
+                        .find(|(s, _)| *s == setting)
+                        .map(|(_, key)| key.clone())
+                        .unwrap_or_default(),
+                };
+                (setting, key)
+            })
+            .collect()
+    }
+
+    /// The name messages give the file: its path, or "security.toml" when no
+    /// file was read, as Go does.
+    pub fn file_name(&self) -> String {
+        self.file_used
+            .as_ref()
+            .map_or_else(|| "security.toml".to_string(), |p| p.display().to_string())
+    }
+}
 
 /// Parse a security.toml file to extract JWT signing keys and TLS configuration.
 /// Format:
@@ -1111,142 +1223,62 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
         }
     };
 
-    let mut cfg = SecurityConfig::default();
+    let table = lowercase_keys(
+        content
+            .parse::<toml::Table>()
+            .unwrap_or_else(|_| lenient_toml_table(&content)),
+    );
+    let setting = |name: &str| toml_setting(&table, name);
+    let text = |name: &str| setting(name).unwrap_or_default();
+    let flag = |name: &str| text(name).parse().unwrap_or(false);
+    let expires =
+        |name: &str, default: i64| setting(name).map_or(0, |v| v.parse().unwrap_or(default));
 
-    #[derive(PartialEq)]
-    enum Section {
-        None,
-        JwtSigning,
-        JwtSigningRead,
-        HttpsClient,
-        Grpc,
-        HttpsVolume,
-        GrpcVolume,
-        Tls,
-        Guard,
-        Access,
-    }
-
-    let mut section = Section::None;
-
-    for line in content.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with('#') || trimmed.is_empty() {
-            continue;
-        }
-        if trimmed == "[jwt.signing.read]" {
-            section = Section::JwtSigningRead;
-            continue;
-        }
-        if trimmed == "[jwt.signing]" {
-            section = Section::JwtSigning;
-            continue;
-        }
-        if trimmed == "[https.client]" {
-            section = Section::HttpsClient;
-            continue;
-        }
-        if trimmed == "[grpc]" {
-            section = Section::Grpc;
-            continue;
-        }
-        if trimmed == "[https.volume]" {
-            section = Section::HttpsVolume;
-            continue;
-        }
-        if trimmed == "[grpc.volume]" {
-            section = Section::GrpcVolume;
-            continue;
-        }
-        if trimmed == "[tls]" {
-            section = Section::Tls;
-            continue;
-        }
-        if trimmed == "[guard]" {
-            section = Section::Guard;
-            continue;
-        }
-        if trimmed == "[access]" {
-            section = Section::Access;
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            section = Section::None;
-            continue;
-        }
-
-        if let Some((key, value)) = trimmed.split_once('=') {
-            let key = key.trim();
-            let value = value.trim().trim_matches('"');
-            match section {
-                Section::JwtSigningRead => match key {
-                    "key" => cfg.jwt_read_signing_key = value.as_bytes().to_vec(),
-                    "expires_after_seconds" => {
-                        cfg.jwt_read_signing_expires = value.parse().unwrap_or(60)
-                    }
-                    _ => {}
-                },
-                Section::JwtSigning => match key {
-                    "key" => cfg.jwt_signing_key = value.as_bytes().to_vec(),
-                    "expires_after_seconds" => {
-                        cfg.jwt_signing_expires = value.parse().unwrap_or(10)
-                    }
-                    _ => {}
-                },
-                Section::HttpsClient => match key {
-                    "enabled" => cfg.https_client_enabled = value.parse().unwrap_or(false),
-                    "cert" => cfg.https_client_cert_file = value.to_string(),
-                    "key" => cfg.https_client_key_file = value.to_string(),
-                    "ca" => cfg.https_client_ca_file = value.to_string(),
-                    _ => {}
-                },
-                Section::Grpc => match key {
-                    "ca" => cfg.grpc_ca_file = value.to_string(),
-                    "allowed_wildcard_domain" => {
-                        cfg.grpc_allowed_wildcard_domain = value.to_string()
-                    }
-                    _ => {}
-                },
-                Section::HttpsVolume => match key {
-                    "cert" => cfg.https_cert_file = value.to_string(),
-                    "key" => cfg.https_key_file = value.to_string(),
-                    "ca" => cfg.https_ca_file = value.to_string(),
-                    _ => {}
-                },
-                Section::GrpcVolume => match key {
-                    "cert" => cfg.grpc_cert_file = value.to_string(),
-                    "key" => cfg.grpc_key_file = value.to_string(),
-                    "client_cert" => cfg.grpc_client_cert_file = value.to_string(),
-                    "client_key" => cfg.grpc_client_key_file = value.to_string(),
-                    // Go only reads CA from [grpc], not [grpc.volume]
-                    "allowed_commonNames" => {
-                        cfg.grpc_volume_allowed_common_names =
-                            value.split(',').map(|name| name.to_string()).collect();
-                    }
-                    _ => {}
-                },
-                Section::Tls => match key {
-                    "min_version" => cfg.tls_policy.min_version = value.to_string(),
-                    "max_version" => cfg.tls_policy.max_version = value.to_string(),
-                    "cipher_suites" => cfg.tls_policy.cipher_suites = value.to_string(),
-                    _ => {}
-                },
-                Section::Guard => {
-                    if key == "white_list" {
-                        cfg.guard_white_list = value
-                            .split(',')
-                            .map(|s| s.trim().to_string())
-                            .filter(|s| !s.is_empty())
-                            .collect();
-                    }
-                }
-                Section::Access => {
-                    if key == "ui" {
-                        cfg.access_ui = value.parse().unwrap_or(false)
-                    }
-                }
-                Section::None => {}
-            }
+    let mut cfg = SecurityConfig {
+        jwt_signing_key: text("jwt.signing.key").into_bytes(),
+        jwt_previous_signing_key: text("jwt.signing.previous_key").into_bytes(),
+        jwt_signing_expires: expires("jwt.signing.expires_after_seconds", 10),
+        jwt_read_signing_key: text("jwt.signing.read.key").into_bytes(),
+        jwt_previous_read_signing_key: text("jwt.signing.read.previous_key").into_bytes(),
+        jwt_read_signing_expires: expires("jwt.signing.read.expires_after_seconds", 60),
+        https_client_enabled: flag("https.client.enabled"),
+        https_client_cert_file: text("https.client.cert"),
+        https_client_key_file: text("https.client.key"),
+        https_client_ca_file: text("https.client.ca"),
+        grpc_ca_file: text("grpc.ca"),
+        grpc_allowed_wildcard_domain: text("grpc.allowed_wildcard_domain"),
+        grpc_health_check_common_names: parse_common_names(&text("grpc.health_check_commonNames")),
+        https_cert_file: text("https.volume.cert"),
+        https_key_file: text("https.volume.key"),
+        https_ca_file: text("https.volume.ca"),
+        grpc_cert_file: text("grpc.volume.cert"),
+        grpc_key_file: text("grpc.volume.key"),
+        grpc_client_cert_file: text("grpc.volume.client_cert"),
+        grpc_client_key_file: text("grpc.volume.client_key"),
+        // Go only reads CA from [grpc], not [grpc.volume]
+        grpc_volume_allowed_common_names: setting("grpc.volume.allowed_commonNames")
+            .map(|names| names.split(',').map(String::from).collect())
+            .unwrap_or_default(),
+        tls_policy: TlsPolicy {
+            min_version: text("tls.min_version"),
+            max_version: text("tls.max_version"),
+            cipher_suites: text("tls.cipher_suites"),
+        },
+        guard_white_list: text("guard.white_list")
+            .split(',')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        access_ui: flag("access.ui"),
+        fips_mode: toml_entry(&table, &["fips", "mode"]).map(toml_text),
+        ..SecurityConfig::default()
+    };
+    for name in seaweed_common::jwt_keys::JWT_KEY_SETTINGS
+        .iter()
+        .filter(|name| name.starts_with("jwt.filer_signing"))
+    {
+        if let Some(key) = setting(name) {
+            cfg.set_filer_jwt_key(name, &key);
         }
     }
 
@@ -1263,8 +1295,164 @@ fn parse_security_config_with_env(path: &str, env: EnvLookup<'_>) -> SecurityCon
     // prefix WEED_, uppercase, replace . with _).
     // e.g. WEED_JWT_SIGNING_KEY overrides [jwt.signing] key
     apply_env_overrides(&mut cfg, env);
+    cfg.file_read = true;
+    cfg.file_used = Some(config_path);
 
     cfg
+}
+
+/// The table header on a trimmed security.toml line, without the trailing
+/// comment TOML allows after it (`[fips] # policy` is `[fips]`), or `None`
+/// when the line is not a header. None of the sections read here has a `#`
+/// in its name.
+fn section_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') {
+        return None;
+    }
+    let header = trimmed
+        .split_once('#')
+        .map_or(trimmed, |(header, _)| header);
+    Some(header.trim_end())
+}
+
+/// The value of the dotted `setting` in `table`, a table from
+/// `lowercase_keys`, as Go's viper GetString reads it: a value that is not a
+/// string reads as its TOML text, and an array or a table as unset.
+fn toml_setting(table: &toml::Table, setting: &str) -> Option<String> {
+    let setting = setting.to_lowercase();
+    let path: Vec<&str> = setting.split('.').collect();
+    match toml_entry(table, &path)? {
+        toml::Value::Array(_) | toml::Value::Table(_) => None,
+        value => Some(toml_text(value)),
+    }
+}
+
+fn toml_text(value: &toml::Value) -> String {
+    match value {
+        toml::Value::String(text) => text.clone(),
+        toml::Value::Float(number) => number.to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// The value at `path` in `table`. As in viper, the longest run of leading
+/// parts that is itself a key wins (`"jwt.signing.key" = ...` over
+/// `[jwt.signing] key`), and a shorter run is tried when the rest of the path
+/// is not under it.
+fn toml_entry<'a>(table: &'a toml::Table, path: &[&str]) -> Option<&'a toml::Value> {
+    (1..=path.len()).rev().find_map(|n| {
+        let value = table.get(&path[..n].join("."))?;
+        match (&path[n..], value) {
+            ([], value) => Some(value),
+            (rest, toml::Value::Table(next)) => toml_entry(next, rest),
+            _ => None,
+        }
+    })
+}
+
+/// `table` with every key lowercased, as viper holds a config file. When two
+/// spellings of a key collide, the one that is not lowercase wins, as it does
+/// in viper.
+fn lowercase_keys(table: toml::Table) -> toml::Table {
+    let mut lowered = toml::Table::new();
+    for (key, value) in table {
+        let value = match value {
+            toml::Value::Table(nested) => toml::Value::Table(lowercase_keys(nested)),
+            other => other,
+        };
+        let lower = key.to_lowercase();
+        if key != lower || !lowered.contains_key(&lower) {
+            lowered.insert(lower, value);
+        }
+    }
+    lowered
+}
+
+/// The `key = value` lines of a file that is not valid TOML, each under its
+/// full dotted name (`jwt.signing.key`), so no line can replace the table
+/// another line's value is in. Go's viper skips such a file; this server keeps
+/// reading what it can from it, one line at a time.
+fn lenient_toml_table(content: &str) -> toml::Table {
+    let mut table = toml::Table::new();
+    let mut section = String::new();
+    let mut in_array_of_tables = false;
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('#') || trimmed.is_empty() {
+            continue;
+        }
+        if let Some(header) = section_header(trimmed) {
+            in_array_of_tables = header.starts_with("[[");
+            section = header
+                .trim_start_matches('[')
+                .trim_end_matches(']')
+                .split('.')
+                .map(|part| format!("{}.", part.trim()))
+                .collect();
+            continue;
+        }
+        if in_array_of_tables {
+            continue;
+        }
+        if let Some((key, value)) = trimmed.split_once('=') {
+            table.insert(
+                format!("{section}{}", key.trim()),
+                toml::Value::String(toml_value_text(value)),
+            );
+        }
+    }
+    table
+}
+
+/// Reads the right-hand side of `key = value` the way TOML (and so Go) does:
+/// escapes decoded, literal strings kept as written, a trailing comment
+/// dropped. Text TOML rejects keeps the plain quote trimming.
+fn toml_value_text(raw: &str) -> String {
+    match format!("v = {raw}").parse::<toml::Table>() {
+        Ok(mut table) => match table.remove("v") {
+            Some(toml::Value::String(text)) => text,
+            Some(other) => other.to_string(),
+            None => String::new(),
+        },
+        Err(_) => raw.trim().trim_matches('"').to_string(),
+    }
+}
+
+/// The FIPS mode this volume server runs in: `WEED_FIPS_MODE`, else
+/// `fips.mode` in `parsed`, the security.toml `--securityFile` names or the
+/// search finds, else off. A file that exists but was not read is an error,
+/// since it may set the mode.
+fn resolve_fips_setting_with_env(
+    security_file: &str,
+    parsed: &SecurityConfig,
+    env: EnvLookup<'_>,
+) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+    let path = parsed
+        .file_used
+        .clone()
+        .or_else(|| resolve_security_config_path(security_file, env).filter(|p| p.exists()));
+    let Some(path) = path else {
+        return seaweed_common::fips::resolve(None, None, env);
+    };
+    fips_setting_from_parsed(path, parsed, env)
+}
+
+/// The FIPS mode `parsed`, the security.toml at `path`, sets with `env`
+/// applied. A parse that could not read the file is an error like the first
+/// read, so a file that stops being readable between the two reads cannot
+/// leave the mode off.
+fn fips_setting_from_parsed(
+    path: PathBuf,
+    parsed: &SecurityConfig,
+    env: EnvLookup<'_>,
+) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+    if !parsed.file_read {
+        return Err(seaweed_common::fips::FipsModeError::File {
+            path,
+            reason: "could not be read".to_string(),
+        });
+    }
+    seaweed_common::fips::resolve(Some(&path), parsed.fips_mode.as_deref(), env)
 }
 
 fn resolve_security_config_path(path: &str, env: EnvLookup<'_>) -> Option<PathBuf> {
@@ -1272,49 +1460,33 @@ fn resolve_security_config_path(path: &str, env: EnvLookup<'_>) -> Option<PathBu
         return Some(PathBuf::from(path));
     }
 
-    default_security_config_candidates(
+    seaweed_common::security_config::find(
         std::env::current_dir().ok().as_deref(),
-        home_dir_from_env(env).as_deref(),
+        seaweed_common::security_config::home_dir(env).as_deref(),
     )
-    .into_iter()
-    .find(|candidate| candidate.is_file())
-}
-
-fn default_security_config_candidates(
-    current_dir: Option<&Path>,
-    home_dir: Option<&Path>,
-) -> Vec<PathBuf> {
-    let mut candidates = Vec::new();
-    if let Some(dir) = current_dir {
-        candidates.push(dir.join(SECURITY_CONFIG_FILE_NAME));
-    }
-    if let Some(home) = home_dir {
-        candidates.push(home.join(".seaweedfs").join(SECURITY_CONFIG_FILE_NAME));
-    }
-    candidates.push(PathBuf::from("/usr/local/etc/seaweedfs").join(SECURITY_CONFIG_FILE_NAME));
-    candidates.push(PathBuf::from("/etc/seaweedfs").join(SECURITY_CONFIG_FILE_NAME));
-    candidates
-}
-
-fn home_dir_from_env(env: EnvLookup<'_>) -> Option<PathBuf> {
-    env("HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            env("USERPROFILE")
-                .filter(|v| !v.is_empty())
-                .map(PathBuf::from)
-        })
 }
 
 /// Apply WEED_ environment variable overrides to a SecurityConfig.
 /// Matches Go's Viper convention: WEED_ prefix, uppercase, dots replaced with underscores.
 fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
+    for setting in seaweed_common::jwt_keys::JWT_KEY_SETTINGS {
+        if setting.starts_with("jwt.filer_signing") {
+            if let Some(v) = env_string(env, &env_name(setting)) {
+                cfg.set_filer_jwt_key(setting, &v);
+            }
+        }
+    }
     if let Some(v) = env_string(env, "WEED_JWT_SIGNING_KEY") {
         cfg.jwt_signing_key = v.into_bytes();
     }
     if let Some(v) = env_string(env, "WEED_JWT_SIGNING_EXPIRES_AFTER_SECONDS") {
         cfg.jwt_signing_expires = v.parse().unwrap_or(cfg.jwt_signing_expires);
+    }
+    if let Some(v) = env_string(env, "WEED_JWT_SIGNING_PREVIOUS_KEY") {
+        cfg.jwt_previous_signing_key = v.into_bytes();
+    }
+    if let Some(v) = env_string(env, "WEED_JWT_SIGNING_READ_PREVIOUS_KEY") {
+        cfg.jwt_previous_read_signing_key = v.into_bytes();
     }
     if let Some(v) = env_string(env, "WEED_JWT_SIGNING_READ_KEY") {
         cfg.jwt_read_signing_key = v.into_bytes();
@@ -1366,6 +1538,9 @@ fn apply_env_overrides(cfg: &mut SecurityConfig, env: EnvLookup<'_>) {
     if let Some(v) = env_string(env, "WEED_GRPC_VOLUME_ALLOWED_COMMONNAMES") {
         cfg.grpc_volume_allowed_common_names = v.split(',').map(|name| name.to_string()).collect();
     }
+    if let Some(v) = env_string(env, "WEED_GRPC_HEALTH_CHECK_COMMONNAMES") {
+        cfg.grpc_health_check_common_names = parse_common_names(&v);
+    }
     if let Some(v) = env_string(env, "WEED_TLS_MIN_VERSION") {
         cfg.tls_policy.min_version = v;
     }
@@ -1403,7 +1578,9 @@ fn detect_host_address() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use seaweed_common::security_config::SECURITY_CONFIG_FILE_NAME;
     use std::collections::HashMap;
+    use std::path::Path;
     use std::sync::{Mutex, MutexGuard, OnceLock};
 
     /// Serialises the tests that move the process working directory against
@@ -1652,6 +1829,46 @@ mod tests {
     }
 
     #[test]
+    fn test_min_free_space_is_low_from_holds_until_margin() {
+        let pct = MinFreeSpace::Percent(7.0);
+        let total = 10_000u64;
+        for (was_low, free, want) in [
+            (false, 699, true),
+            (false, 702, false),
+            (true, 702, true),
+            (true, 799, true),
+            (true, 800, false),
+            (false, 799, false),
+        ] {
+            assert_eq!(
+                pct.is_low_from(was_low, free, total),
+                want,
+                "percent was_low={was_low} free={free}"
+            );
+        }
+
+        let gib = 1u64 << 30;
+        let bytes = MinFreeSpace::Bytes(70 * gib);
+        let total = 1000 * gib;
+        for (was_low, free, want) in [
+            (false, 70 * gib - 1, true),
+            (false, 70 * gib, false),
+            (true, 70 * gib + 1, true),
+            (true, 80 * gib - 1, true),
+            (true, 80 * gib, false),
+        ] {
+            assert_eq!(
+                bytes.is_low_from(was_low, free, total),
+                want,
+                "bytes was_low={was_low} free={free}"
+            );
+        }
+
+        let near_max = MinFreeSpace::Bytes(u64::MAX - 1);
+        assert!(near_max.is_low_from(true, u64::MAX - 1, u64::MAX));
+    }
+
+    #[test]
     fn test_parse_min_free_spaces_percent() {
         let result = parse_min_free_spaces("", "1").unwrap();
         assert_eq!(result.len(), 1);
@@ -1878,6 +2095,58 @@ mod tests {
     }
 
     #[test]
+    fn test_jwt_keys_include_the_filer_keys_and_their_env_overrides() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"
+[jwt.signing]
+key = "volume-write"
+previous_key = "volume-write-old"
+
+[jwt.signing.read]
+key = "volume-read"
+
+[jwt.filer_signing]
+key = "filer-write"
+grpc_key = "filer-grpc"
+
+[jwt.filer_signing.read]
+previous_key = "filer-read-old"
+
+[jwt.filer_signing.subscribe]
+key = "filer-subscribe"
+"#,
+        )
+        .unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let env = fake_env(&[("WEED_JWT_FILER_SIGNING_KEY", "filer-write-env")]);
+        let cfg = parse_security_config_with_env(path, &env);
+        let keys: Vec<(&str, String)> = cfg
+            .jwt_keys()
+            .into_iter()
+            .map(|(setting, key)| (setting, String::from_utf8(key).unwrap()))
+            .collect();
+        let want = [
+            ("jwt.signing.key", "volume-write"),
+            ("jwt.signing.previous_key", "volume-write-old"),
+            ("jwt.signing.read.key", "volume-read"),
+            ("jwt.signing.read.previous_key", ""),
+            ("jwt.filer_signing.key", "filer-write-env"),
+            ("jwt.filer_signing.previous_key", ""),
+            ("jwt.filer_signing.read.key", ""),
+            ("jwt.filer_signing.read.previous_key", "filer-read-old"),
+            ("jwt.filer_signing.grpc_key", "filer-grpc"),
+            ("jwt.filer_signing.grpc_previous_key", ""),
+            ("jwt.filer_signing.subscribe.key", "filer-subscribe"),
+        ];
+        let want: Vec<(&str, String)> = want.iter().map(|(s, k)| (*s, k.to_string())).collect();
+        assert_eq!(keys, want);
+        assert_eq!(cfg.file_name(), path);
+        assert_eq!(SecurityConfig::default().file_name(), "security.toml");
+    }
+
+    #[test]
     fn test_parse_security_config_access_ui() {
         let tmp = tempfile::NamedTempFile::new().unwrap();
         std::fs::write(
@@ -1895,6 +2164,34 @@ ui = true
         let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &|_| None);
         assert_eq!(cfg.jwt_signing_key, b"secret");
         assert!(cfg.access_ui);
+    }
+
+    #[test]
+    fn test_parse_security_config_reads_toml_strings() {
+        for (encoded, expected) in [
+            (r#""plain""#, "plain"),
+            (r#""key\n""#, "key\n"),
+            (r#""quote\"slash\\tab\t""#, "quote\"slash\\tab\t"),
+            (r#""key""#, "key"),
+            ("'literal\\key'", "literal\\key"),
+            (r#""key" # comment"#, "key"),
+            (r#""YWJj==""#, "YWJj=="),
+            ("unquoted", "unquoted"),
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(
+                tmp.path(),
+                format!(
+                    "[jwt.signing]\nkey = {encoded}\n\n[jwt.signing.read]\nkey = {encoded}\n\
+                     expires_after_seconds = 30 # seconds\n"
+                ),
+            )
+            .unwrap();
+            let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &|_| None);
+            assert_eq!(cfg.jwt_signing_key, expected.as_bytes(), "{encoded}");
+            assert_eq!(cfg.jwt_read_signing_key, expected.as_bytes(), "{encoded}");
+            assert_eq!(cfg.jwt_read_signing_expires, 30, "{encoded}");
+        }
     }
 
     #[test]
@@ -1995,6 +2292,7 @@ client_key = "/etc/seaweedfs/volume-client-key.pem"
             r#"
 [grpc]
 allowed_wildcard_domain = ".example.com"
+health_check_commonNames = "blackbox, ,probe"
 
 [grpc.volume]
 allowed_commonNames = "volume-a.internal,volume-b.internal"
@@ -2010,6 +2308,10 @@ allowed_commonNames = "volume-a.internal,volume-b.internal"
                 String::from("volume-a.internal"),
                 String::from("volume-b.internal")
             ]
+        );
+        assert_eq!(
+            cfg.grpc_health_check_common_names,
+            vec![String::from("blackbox"), String::from("probe")]
         );
     }
 
@@ -2161,6 +2463,309 @@ cipher_suites = "TLS_ECDHE_RSA_WITH_AES_128_GCM_SHA256"
         let env = fake_env(&[("WEED_JWT_SIGNING_KEY", "env-secret")]);
         let cfg = parse_security_config_with_env("", &env);
         assert_eq!(cfg.jwt_signing_key, b"env-secret");
+    }
+
+    #[test]
+    fn test_empty_env_override_keeps_the_file_value() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"
+[jwt.signing]
+key = "file-write"
+
+[jwt.filer_signing]
+key = "file-filer"
+
+[grpc]
+ca = "/file/ca.pem"
+"#,
+        )
+        .unwrap();
+        let env = fake_env(&[
+            ("WEED_JWT_SIGNING_KEY", ""),
+            ("WEED_JWT_FILER_SIGNING_KEY", ""),
+            ("WEED_GRPC_CA", ""),
+        ]);
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &env);
+        assert_eq!(cfg.jwt_signing_key, b"file-write");
+        assert_eq!(cfg.grpc_ca_file, "/file/ca.pem");
+        let filer_key = cfg
+            .jwt_keys()
+            .into_iter()
+            .find(|(setting, _)| *setting == "jwt.filer_signing.key")
+            .map(|(_, key)| key);
+        assert_eq!(filer_key.as_deref(), Some(&b"file-filer"[..]));
+    }
+
+    #[test]
+    fn test_previous_signing_keys_from_file_and_env() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            tmp.path(),
+            r#"
+[jwt.signing]
+key = "write-new"
+previous_key = "write-old"
+[jwt.signing.read]
+key = "read-new"
+previous_key = "read-old"
+"#,
+        )
+        .unwrap();
+        let path = tmp.path().to_str().unwrap();
+
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.jwt_previous_signing_key, b"write-old");
+        assert_eq!(cfg.jwt_previous_read_signing_key, b"read-old");
+
+        let env = fake_env(&[
+            ("WEED_JWT_SIGNING_PREVIOUS_KEY", "env-write-old"),
+            ("WEED_JWT_SIGNING_READ_PREVIOUS_KEY", "env-read-old"),
+        ]);
+        let cfg = parse_security_config_with_env(path, &env);
+        assert_eq!(cfg.jwt_previous_signing_key, b"env-write-old");
+        assert_eq!(cfg.jwt_previous_read_signing_key, b"env-read-old");
+    }
+
+    #[test]
+    fn test_security_config_file_read() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "[jwt.signing]\nkey = \"secret\"\n").unwrap();
+        let path = tmp.path().to_str().unwrap().to_string();
+        assert!(parse_security_config_with_env(&path, &fake_env(&[])).file_read);
+
+        drop(tmp);
+        let env = fake_env(&[("WEED_JWT_SIGNING_KEY", "env-secret")]);
+        let cfg = parse_security_config_with_env(&path, &env);
+        assert!(!cfg.file_read);
+        assert_eq!(cfg.jwt_signing_key, b"env-secret");
+    }
+
+    #[test]
+    fn test_fips_mode_from_the_security_file_and_env() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), "[fips]\nmode = \"on\"\n").unwrap();
+        let path = tmp.path().to_str().unwrap();
+
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+        let env = fake_env(&[("WEED_FIPS_MODE", "strict")]);
+        let setting = fips_setting_of(path, &env).unwrap();
+        assert_eq!(setting.mode, FipsMode::Strict);
+        let env = fake_env(&[("WEED_FIPS_MODE", "only")]);
+        assert!(fips_setting_of(path, &env).is_err());
+
+        std::fs::write(tmp.path(), "[jwt.signing]\nkey = \"secret\"\n").unwrap();
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::Off);
+    }
+
+    #[test]
+    fn test_fips_mode_is_read_with_the_jwt_keys_from_a_lenient_file() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[fips]\nmode = \"on\"\n[jwt.signing]\nkey = unquoted-secret\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        assert!(text.parse::<toml::Table>().is_err(), "not TOML");
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.jwt_signing_key, b"unquoted-secret");
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+
+        std::fs::write(tmp.path(), "[fips]\nmode = [\"strict\"]\n").unwrap();
+        assert!(fips_setting_of(path, &fake_env(&[])).is_err());
+    }
+
+    #[test]
+    fn test_lenient_file_keeps_a_key_a_later_line_would_shadow() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[jwt.signing]\nkey = \"0123456789abcdef\"\n[jwt]\nsigning = \"x\"\n\
+                    [jwt.signing.key]\nx = unquoted\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        assert!(text.parse::<toml::Table>().is_err(), "not TOML");
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        assert_eq!(cfg.jwt_signing_key, b"0123456789abcdef");
+    }
+
+    #[test]
+    fn test_lenient_file_skips_array_of_tables_sections() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[jwt.signing]\nkey = \"0123456789abcdef\"\n[[jwt.signing]]\nkey = \"\"\n\
+                    [fips]\nmode = \"on\"\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        assert!(text.parse::<toml::Table>().is_err(), "not TOML");
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        assert_eq!(cfg.jwt_signing_key, b"0123456789abcdef");
+        assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
+    }
+
+    #[test]
+    fn test_section_headers_with_a_trailing_comment() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let text = "[fips] # deployment policy\nmode = \"on\"\n\
+                    [jwt.signing]   # comment\nkey = \"secret\"\n\
+                    [other] # not read\nkey = \"ignored\"\n";
+        std::fs::write(tmp.path(), text).unwrap();
+        let path = tmp.path().to_str().unwrap();
+        assert!(text.parse::<toml::Table>().is_ok(), "TOML, as Go reads it");
+
+        let cfg = parse_security_config_with_env(path, &fake_env(&[]));
+        assert_eq!(cfg.fips_mode.as_deref(), Some("on"));
+        assert_eq!(cfg.jwt_signing_key, b"secret");
+        let setting = fips_setting_of(path, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
+    }
+
+    #[test]
+    fn test_security_config_reads_the_toml_forms_go_reads() {
+        for text in [
+            "[jwt.signing]\n\"key\" = \"0123456789\"\n\
+             [jwt.filer_signing]\n'key' = \"0123456789\"\n[fips]\n\"mode\" = \"on\"\n",
+            "[jwt.signing]\nkey = \"\"\"\n0123456789\"\"\"\n\
+             [jwt.filer_signing]\nkey = '''\n0123456789'''\n[fips]\nmode = \"on\"\n",
+            "jwt.signing.key = \"0123456789\"\njwt.filer_signing.key = \"0123456789\"\n\
+             fips.mode = \"on\"\n",
+            "[jwt]\nsigning = { key = \"0123456789\" }\nfiler_signing = { key = \"0123456789\" }\n\
+             [fips]\nmode = \"on\"\n",
+            "[ \"jwt\" . signing ]\nKey = \"0123456789\"\n[jwt.\"filer_signing\"]\nKEY = \"0123456789\"\n\
+             [FIPS]\nMode = \"on\"\n",
+        ] {
+            let tmp = tempfile::NamedTempFile::new().unwrap();
+            std::fs::write(tmp.path(), text).unwrap();
+            assert!(
+                text.parse::<toml::Table>().is_ok(),
+                "TOML, as Go reads it: {text}"
+            );
+            let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+            let keys = cfg.jwt_keys();
+            for setting in ["jwt.signing.key", "jwt.filer_signing.key"] {
+                let key = keys
+                    .iter()
+                    .find(|(s, _)| *s == setting)
+                    .map(|(_, k)| k.as_slice());
+                assert_eq!(key, Some(&b"0123456789"[..]), "{setting} in {text}");
+            }
+            assert_eq!(cfg.fips_mode.as_deref(), Some("on"), "{text}");
+        }
+    }
+
+    fn fips_setting_of(
+        path: &str,
+        env: EnvLookup<'_>,
+    ) -> Result<seaweed_common::fips::Setting, seaweed_common::fips::FipsModeError> {
+        resolve_fips_setting_with_env(path, &parse_security_config_with_env(path, env), env)
+    }
+
+    #[test]
+    fn test_fips_mode_comes_from_the_read_the_jwt_keys_come_from() {
+        use seaweed_common::fips::FipsMode;
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        let path = tmp.path().to_str().unwrap();
+        std::fs::write(tmp.path(), "[fips]\nmode = \"strict\"\n").unwrap();
+        let parsed = parse_security_config_with_env(path, &fake_env(&[]));
+        std::fs::write(tmp.path(), "[fips]\nmode = \"off\"\n").unwrap();
+        let setting = resolve_fips_setting_with_env(path, &parsed, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::Strict);
+    }
+
+    /// The value Go's viper GetString reads for `jwt.filer_signing.key` from
+    /// security.toml `text`, as this server reads it.
+    fn filer_jwt_key(text: &str) -> Vec<u8> {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), text).unwrap();
+        assert!(text.parse::<toml::Table>().is_ok(), "TOML: {text}");
+        let cfg = parse_security_config_with_env(tmp.path().to_str().unwrap(), &fake_env(&[]));
+        cfg.jwt_keys()
+            .into_iter()
+            .find(|(s, _)| *s == "jwt.filer_signing.key")
+            .map(|(_, k)| k)
+            .unwrap()
+    }
+
+    #[test]
+    fn test_security_config_prefers_the_longest_literal_key_as_go_does() {
+        let nested = "[jwt.filer_signing]\nkey = \"0123456789abcdef\"\n";
+        for literal in [
+            "\"jwt.filer_signing.key\" = \"short\"\n",
+            "[jwt]\n\"filer_signing.key\" = \"short\"\n",
+        ] {
+            assert_eq!(filer_jwt_key(&format!("{literal}{nested}")), b"short");
+        }
+        assert_eq!(
+            filer_jwt_key(&format!("\"jwt.filer_signing\" = \"x\"\n{nested}")),
+            b"0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn test_security_config_resolves_key_case_collisions_as_go_does() {
+        for text in [
+            "[jwt.filer_signing]\nkey = \"0123456789abcdef\"\nKEY = \"short\"\n",
+            "[jwt.filer_signing]\nKEY = \"short\"\nkey = \"0123456789abcdef\"\n",
+            "[jwt.filer_signing]\nkey = \"0123456789abcdef\"\n[JWT.filer_signing]\nkey = \"short\"\n",
+        ] {
+            assert_eq!(filer_jwt_key(text), b"short", "{text}");
+        }
+        assert_eq!(
+            filer_jwt_key("[JWT.Filer_Signing]\nKey = \"0123456789abcdef\"\n"),
+            b"0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn test_security_config_reads_a_non_string_jwt_key_as_go_does() {
+        assert_eq!(filer_jwt_key("[jwt.filer_signing]\nkey = [\"x\"]\n"), b"");
+        assert_eq!(filer_jwt_key("[jwt.filer_signing.key]\nx = \"y\"\n"), b"");
+        assert_eq!(filer_jwt_key("[jwt.filer_signing]\nkey = 1234\n"), b"1234");
+    }
+
+    #[test]
+    fn test_security_config_reads_a_float_jwt_key_as_go_does() {
+        let key = filer_jwt_key("[jwt.filer_signing]\nkey = 1234567890123.0\n");
+        assert_eq!(key, b"1234567890123");
+        let key = filer_jwt_key("[jwt.filer_signing]\nkey = \"1234567890123.0\"\n");
+        assert_eq!(key, b"1234567890123.0");
+    }
+
+    #[test]
+    fn test_fips_mode_refuses_a_security_file_it_cannot_read() {
+        let tmp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(tmp.path(), b"[fips]\nmode = \"on\"\n\xff\xfe\n").unwrap();
+        let path = tmp.path().to_str().unwrap();
+        let err = fips_setting_of(path, &fake_env(&[])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("cannot tell whether it sets fips.mode"),
+            "{err}"
+        );
+        let missing = format!("{path}.missing");
+        let setting = fips_setting_of(&missing, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, seaweed_common::fips::FipsMode::Off);
+    }
+
+    #[test]
+    fn test_fips_mode_refuses_a_parse_that_did_not_read_the_file() {
+        use seaweed_common::fips::FipsMode;
+        let path = PathBuf::from("/etc/seaweedfs/security.toml");
+        let unread = SecurityConfig::default();
+        let err = fips_setting_from_parsed(path.clone(), &unread, &fake_env(&[])).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("could not be read; cannot tell whether it sets fips.mode"),
+            "{err}"
+        );
+
+        let read = SecurityConfig {
+            file_read: true,
+            fips_mode: Some("on".to_string()),
+            ..SecurityConfig::default()
+        };
+        let setting = fips_setting_from_parsed(path, &read, &fake_env(&[])).unwrap();
+        assert_eq!(setting.mode, FipsMode::On);
     }
 
     #[test]

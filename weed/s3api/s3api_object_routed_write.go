@@ -14,6 +14,7 @@ import (
 	"github.com/seaweedfs/seaweedfs/weed/pb/filer_pb"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3_constants"
 	"github.com/seaweedfs/seaweedfs/weed/s3api/s3err"
+	"github.com/seaweedfs/seaweedfs/weed/security"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -79,8 +80,8 @@ func routeWriteCondition(r *http.Request, uniqueWritePath bool) (*filer_pb.Write
 
 // buildWriteCondition reduces the request's conditional headers to a
 // WriteCondition evaluated under the owner's object-path lock. Every header
-// form reduces to clauses (ETag lists and weak ETags compare through the same
-// canonicalization the gateway applies; time conditions become unix bounds),
+// form reduces to clauses (ETag lists compare as the gateway does: weakly for
+// If-None-Match, strongly for If-Match; time conditions become unix bounds),
 // composed per RFC 7232 precedence: If-Unmodified-Since is ignored when
 // If-Match is present, If-Modified-Since when If-None-Match is. ok=false only
 // when the headers cannot even parse; a nil condition with ok=true means
@@ -105,7 +106,7 @@ func buildWriteCondition(r *http.Request) (*filer_pb.WriteCondition, bool) {
 	if headers.ifNoneMatch == "*" {
 		clauses = append(clauses, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_NOT_EXISTS})
 	} else if headers.ifNoneMatch != "" {
-		clauses = append(clauses, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: etagList(headers.ifNoneMatch)})
+		clauses = append(clauses, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_ETAG_NOT_MATCH, Etags: etagList(headers.ifNoneMatch), AllowWeak: true})
 	}
 	if !headers.ifModifiedSince.IsZero() && headers.ifNoneMatch == "" {
 		clauses = append(clauses, &filer_pb.WriteCondition_Clause{Kind: filer_pb.WriteCondition_IF_MODIFIED_SINCE, UnixTime: headers.ifModifiedSince.Unix()})
@@ -113,20 +114,18 @@ func buildWriteCondition(r *http.Request) (*filer_pb.WriteCondition, bool) {
 	return &filer_pb.WriteCondition{Clauses: clauses}, true
 }
 
-// buildDeleteCondition reduces a DeleteObject's If-Match header to a condition;
-// DeleteObject honors only If-Match, matching checkDeleteIfMatch.
-func buildDeleteCondition(r *http.Request) (*filer_pb.WriteCondition, bool) {
+// buildDeleteCondition reduces a DeleteObject's If-Match header to a condition,
+// nil when unconditional; DeleteObject honors only If-Match, matching
+// checkDeleteIfMatch, whose comparison the filer applies to every listed ETag.
+func buildDeleteCondition(r *http.Request) *filer_pb.WriteCondition {
 	ifMatch := strings.TrimSpace(r.Header.Get(s3_constants.IfMatch))
 	switch {
 	case ifMatch == "":
-		return nil, true
+		return nil
 	case ifMatch == "*":
-		return clause(filer_pb.WriteCondition_IF_EXISTS), true
+		return clause(filer_pb.WriteCondition_IF_EXISTS)
 	default:
-		if etag, single := singleStrongETag(ifMatch); single {
-			return etagClause(filer_pb.WriteCondition_IF_ETAG_MATCH, etag), true
-		}
-		return nil, false
+		return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: filer_pb.WriteCondition_IF_ETAG_MATCH, Etags: etagList(ifMatch)}}}
 	}
 }
 
@@ -134,31 +133,17 @@ func clause(kind filer_pb.WriteCondition_Kind) *filer_pb.WriteCondition {
 	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: kind}}}
 }
 
-func etagClause(kind filer_pb.WriteCondition_Kind, etag string) *filer_pb.WriteCondition {
-	return &filer_pb.WriteCondition{Clauses: []*filer_pb.WriteCondition_Clause{{Kind: kind, Etags: []string{etag}}}}
-}
-
-// singleStrongETag returns the normalized ETag when v carries exactly one strong
-// ETag, and false for ETag lists or weak ("W/") ETags.
-func singleStrongETag(v string) (string, bool) {
-	v = strings.TrimSpace(v)
-	if strings.Contains(v, ",") {
-		return "", false
-	}
-	if strings.HasPrefix(v, "W/") || strings.HasPrefix(v, "w/") {
-		return "", false
-	}
-	return strings.Trim(v, `"`), true
-}
-
-// etagList splits a conditional ETag header into its candidates, each kept
-// verbatim — the evaluator's canonicalization handles quotes and weak markers.
+// etagList splits a conditional ETag header into its candidates the way
+// util.ETagListMatches does, each kept verbatim — the evaluator's
+// canonicalization handles quotes and weak markers.
 func etagList(v string) []string {
-	parts := strings.Split(v, ",")
-	for i := range parts {
-		parts[i] = strings.TrimSpace(parts[i])
+	var tags []string
+	for _, tag := range util.SplitETagList(v) {
+		if tag = strings.TrimSpace(tag); tag != "" {
+			tags = append(tags, tag)
+		}
 	}
-	return parts
+	return tags
 }
 
 // objectTxnOnFiler applies a routed transaction, preferring the object's owner
@@ -183,7 +168,7 @@ func (s3a *S3ApiServer) objectTxnOnFiler(owner pb.ServerAddress, req *filer_pb.O
 		return e
 	}
 	if s3a.filerClient == nil {
-		err := pb.WithFilerClient(false, 0, owner, s3a.option.GrpcDialOption, txn)
+		err := pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, txn)
 		return resp, err
 	}
 	// Skip an owner whose recent write hit a transport error so a dead/stale
@@ -208,7 +193,7 @@ func (s3a *S3ApiServer) withWriteOwnerFilerClient(owner pb.ServerAddress, fn fun
 		return s3a.WithFilerClient(false, fn)
 	}
 	if s3a.filerClient == nil {
-		return pb.WithFilerClient(false, 0, owner, s3a.option.GrpcDialOption, fn)
+		return pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, fn)
 	}
 	preferred := owner
 	if s3a.ownerRecentlyUnreachable(owner) {
@@ -252,8 +237,8 @@ func (s3a *S3ApiServer) routedPut(owner pb.ServerAddress, routeKey, lockKey, fil
 // default filer (e.g. multipart completion of a non-versioned object). cond is
 // the request's write condition, evaluated on the object under the transaction
 // lock; condAltKey falls back to the .versions directory when the object slot
-// is empty (suspended or versioned buckets).
-func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) error {
+// is empty (suspended or versioned buckets). It returns the commit's filer stamp.
+func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) (int64, error) {
 	now := time.Now().Unix()
 	entry := &filer_pb.Entry{
 		Name: name,
@@ -279,7 +264,7 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 	}
 	resp, err := s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, finalize)
 	if err != nil {
-		return err
+		return 0, err
 	}
 	if resp.ErrorCode == filer_pb.FilerError_EXISTING_IS_DIRECTORY && !isReservedDirectoryName(name) {
 		// Other keys are nested under this one, so the object goes onto the
@@ -287,19 +272,22 @@ func (s3a *S3ApiServer) routedMkFile(owner pb.ServerAddress, routeKey, parentDir
 		entry.MarkPrefixObject()
 		resp, err = s3a.routedPut(owner, routeKey, filePath, filePath, entry, cond, "", condAltKey, false, putCondition, putConditionKey, finalize)
 		if err != nil {
-			return err
+			return 0, err
 		}
 	}
 	if resp.ErrorCode == filer_pb.FilerError_PRECONDITION_FAILED {
 		if resp.FailedMutation == nil {
-			return errObjectPrecondition
+			return 0, errObjectPrecondition
 		}
-		return errUploadRemoved
+		return 0, errUploadRemoved
 	}
 	if resp.Error != "" {
-		return fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
+		if sentinel := filer_pb.FilerErrorToSentinel(resp.ErrorCode); sentinel != nil {
+			return 0, fmt.Errorf("routed mkfile %s/%s: %w", parentDir, name, sentinel)
+		}
+		return 0, fmt.Errorf("routed mkfile %s/%s: %s", parentDir, name, resp.Error)
 	}
-	return nil
+	return resp.LogTsNs, nil
 }
 
 // errUploadRemoved is a routed commit rejected because the upload directory's
@@ -319,12 +307,12 @@ var errObjectPrecondition = errors.New("object precondition failed")
 // selection and forwarding stay consistent. cond is the request's write
 // condition, enforced on the owner under the transaction lock; condAltKey is
 // the .versions directory a conditional check falls back to when the bucket
-// tracks versions.
-func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) error {
+// tracks versions. It returns the commit's filer stamp, 0 off the owner.
+func (s3a *S3ApiServer) writeMultipartObject(owner pb.ServerAddress, routeKey, dir, name string, chunks []*filer_pb.FileChunk, fn func(*filer_pb.Entry), removal *uploadRemovalTxn, cond *filer_pb.WriteCondition, condAltKey string) (int64, error) {
 	if owner != "" {
 		return s3a.routedMkFile(owner, routeKey, dir, name, chunks, fn, removal, cond, condAltKey)
 	}
-	return s3a.mkFile(dir, name, chunks, fn)
+	return 0, s3a.mkFile(dir, name, chunks, fn)
 }
 
 // uploadRemovalTxn carries the PUT precondition and mutation that drop a
@@ -342,17 +330,17 @@ type uploadRemovalTxn struct {
 // upload's directory inside the object's commit, after freeing the part
 // entries the object does not reference. It is nil when the write is not
 // routed and the upload directory still needs post-commit cleanup.
-func (s3a *S3ApiServer) routedUploadRemoval(ctx context.Context, owner pb.ServerAddress, uploadDirectory, bucket, uploadId string, completionState *multipartCompletionState) (*uploadRemovalTxn, error) {
+func (s3a *S3ApiServer) routedUploadRemoval(ctx context.Context, owner pb.ServerAddress, uploadDirectory, bucket, object, uploadId string, completionState *multipartCompletionState) (*uploadRemovalTxn, error) {
 	if owner == "" {
 		return nil, nil
 	}
 	// Older filers ignore the mutation's upload-exists condition, so during an
 	// upgrade this gateway-side check keeps the same guard window the
 	// pre-transaction code had.
-	if exists, err := s3a.exists(s3a.genUploadsFolder(bucket), uploadId, true); err == nil && !exists {
+	if _, err := s3a.lookupEntryPreferringOwner(owner, s3a.genUploadsFolder(bucket), uploadId); errors.Is(err, filer_pb.ErrNotFound) {
 		return nil, errUploadRemoved
 	}
-	if err := s3a.deleteUnusedPartEntries(ctx, uploadDirectory, bucket, uploadId, completionState); err != nil {
+	if err := s3a.deleteUnusedPartEntries(ctx, uploadDirectory, bucket, object, uploadId, completionState); err != nil {
 		return nil, err
 	}
 	conditionKey, condition := uploadExistsCondition(uploadDirectory)
@@ -385,7 +373,8 @@ func (s3a *S3ApiServer) routedDelete(owner pb.ServerAddress, bucket, object stri
 // source snapshot. UpdateEntry routes conditional writes to the owner and checks
 // the condition under its path lock, so concurrent content, ACL or retention
 // updates cannot be overwritten by a stale self-copy. Chunks are reused in place.
-func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddress, bucket, object string, current, updated *filer_pb.Entry) error {
+// It returns the update's filer stamp.
+func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddress, bucket, object string, current, updated *filer_pb.Entry) (int64, error) {
 	fullpath := util.NewFullPath(s3a.bucketDir(bucket), object)
 	dir, _ := fullpath.DirAndName()
 	req := &filer_pb.UpdateEntryRequest{
@@ -397,9 +386,13 @@ func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddre
 		}}},
 	}
 	var conditionErr error
+	var logTsNs int64
 	update := func(client filer_pb.SeaweedFilerClient) error {
-		err := filer_pb.UpdateEntry(ctx, client, req)
+		resp, err := filer_pb.UpdateEntryWithResponse(ctx, client, req)
 		switch status.Code(err) {
+		case codes.OK:
+			logTsNs = resp.LogTsNs
+			return nil
 		case codes.FailedPrecondition, codes.NotFound:
 			// These are authoritative replies from a healthy owner, not a
 			// transport failure. Do not replay them or mark the owner down.
@@ -411,12 +404,12 @@ func (s3a *S3ApiServer) routedSelfCopy(ctx context.Context, owner pb.ServerAddre
 	}
 	var err error
 	if s3a.filerClient == nil {
-		err = pb.WithFilerClient(false, 0, owner, s3a.option.GrpcDialOption, update)
+		err = pb.WithGrpcFilerClient(false, 0, owner, s3a.option.GrpcDialOption, security.FilerAdminToken, update)
 	} else {
 		err = s3a.withFilerClientFailover(ctx, owner, false, false, update)
 	}
 	if err != nil {
-		return err
+		return 0, err
 	}
-	return conditionErr
+	return logTsNs, conditionErr
 }

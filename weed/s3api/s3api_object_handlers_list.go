@@ -69,6 +69,13 @@ type listBucketResultV1 struct {
 }
 
 func toListBucketResultV1(in ListBucketResult) listBucketResultV1 {
+	if in.EncodingType == s3.EncodingTypeUrl {
+		// botocore does not decode the V1 Prefix, so it stays raw unless XML cannot carry it.
+		if !isXMLText(in.Prefix) {
+			in.Prefix = urlPathEscape(in.Prefix)
+		}
+		in.Delimiter = urlPathEscape(in.Delimiter)
+	}
 	return listBucketResultV1{
 		Metadata:       in.Metadata,
 		Name:           in.Name,
@@ -107,17 +114,16 @@ func (s3a *S3ApiServer) ListObjectsV2Handler(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	startAfterKey := decodeMarkerEcho(startAfter, encodingTypeUrl)
 	marker := decodeListContinuationToken(continuationToken.string)
 	if !continuationToken.set {
-		marker = startAfterKey
+		marker = startAfter
 	}
 
 	// Adjust marker if it ends with delimiter to skip all entries with that prefix
 	requestMarker := marker
 	marker = adjustMarkerForDelimiter(marker, originalPrefix, delimiter)
 
-	response, err := s3a.listFilerEntries(r.Context(), listObjectsRequest{
+	listRequest := listObjectsRequest{
 		bucket:          bucket,
 		prefix:          originalPrefix,
 		marker:          marker,
@@ -126,7 +132,11 @@ func (s3a *S3ApiServer) ListObjectsV2Handler(w http.ResponseWriter, r *http.Requ
 		maxKeys:         maxKeys,
 		encodingTypeUrl: encodingTypeUrl,
 		fetchOwner:      fetchOwner,
-	})
+	}
+	if r.URL.Query().Get(listMetadataQuery) == "true" {
+		listRequest.userMetadata = s3a.listMetadataFor(r, bucket)
+	}
+	response, err := s3a.listFilerEntries(r.Context(), listRequest)
 
 	if err != nil {
 		s3err.WriteErrorResponse(w, r, s3err.ErrInternalError)
@@ -155,7 +165,9 @@ func (s3a *S3ApiServer) ListObjectsV2Handler(w http.ResponseWriter, r *http.Requ
 	}
 	if encodingTypeUrl {
 		responseV2.EncodingType = s3.EncodingTypeUrl
-		responseV2.StartAfter = urlPathEscape(startAfterKey)
+		responseV2.StartAfter = urlPathEscape(startAfter)
+		responseV2.Prefix = urlPathEscape(response.Prefix)
+		responseV2.Delimiter = urlPathEscape(response.Delimiter)
 	}
 
 	glog.V(3).Infof("ListObjectsV2Handler response: %+v", responseV2)
@@ -193,25 +205,6 @@ func encodeMarkerEcho(marker string, encodingTypeUrl bool) string {
 	marker = encodeListContinuationToken(marker)
 	if encodingTypeUrl {
 		marker = urlPathEscape(marker)
-	}
-	return marker
-}
-
-// decodeMarkerEcho reverses the wire encoding on a marker the client echoes
-// back: under encoding-type=url the emitted echo was urlPathEscape'd. Only a
-// value that is the canonical escaped form of its unescape could have come
-// from that encoder — "a%2541" round-trips to itself, "a%41" does not — so
-// anything else stays the raw key the client sent.
-func decodeMarkerEcho(marker string, encodingTypeUrl bool) string {
-	return decodeEscapedEcho(marker, encodingTypeUrl, urlPathEscape)
-}
-
-func decodeEscapedEcho(marker string, encodingTypeUrl bool, escape func(string) string) string {
-	if !encodingTypeUrl {
-		return marker
-	}
-	if unescaped, err := url.QueryUnescape(marker); err == nil && escape(unescaped) == marker {
-		return unescaped
 	}
 	return marker
 }
@@ -297,7 +290,7 @@ func (s3a *S3ApiServer) ListObjectsV1Handler(w http.ResponseWriter, r *http.Requ
 	}
 
 	// Adjust marker if it ends with delimiter to skip all entries with that prefix
-	requestMarker := decodeListContinuationToken(decodeMarkerEcho(listMarker, encodingTypeUrl))
+	requestMarker := decodeListContinuationToken(listMarker)
 	marker := adjustMarkerForDelimiter(requestMarker, originalPrefix, delimiter)
 
 	response, err := s3a.listFilerEntries(r.Context(), listObjectsRequest{
@@ -333,26 +326,31 @@ func sanitizeV1MarkerEcho(response *ListBucketResult, marker string, encodingTyp
 		return
 	}
 
-	markerCandidates := map[string]struct{}{
+	// Content keys travel in the response wire encoding while NextMarker stays
+	// the raw key, so each compares against the marker in its own form.
+	rawCandidates := map[string]struct{}{
 		marker:                          {},
 		strings.TrimPrefix(marker, "/"): {},
 	}
+	keyCandidates := rawCandidates
 	if encodingTypeUrl {
-		escapedMarker := urlPathEscape(strings.TrimPrefix(marker, "/"))
-		markerCandidates[escapedMarker] = struct{}{}
+		keyCandidates = make(map[string]struct{}, len(rawCandidates))
+		for m := range rawCandidates {
+			keyCandidates[urlPathEscape(m)] = struct{}{}
+		}
 	}
-	matchesMarker := func(v string) bool {
-		if _, ok := markerCandidates[v]; ok {
+	matchesMarker := func(candidates map[string]struct{}, v string) bool {
+		if _, ok := candidates[v]; ok {
 			return true
 		}
-		_, ok := markerCandidates[strings.TrimPrefix(v, "/")]
+		_, ok := candidates[strings.TrimPrefix(v, "/")]
 		return ok
 	}
 
 	if len(response.Contents) > 0 {
 		filtered := response.Contents[:0]
 		for _, content := range response.Contents {
-			if matchesMarker(content.Key) {
+			if matchesMarker(keyCandidates, content.Key) {
 				continue
 			}
 			filtered = append(filtered, content)
@@ -362,7 +360,7 @@ func sanitizeV1MarkerEcho(response *ListBucketResult, marker string, encodingTyp
 
 	// doListFilerEntries advances nextMarker to the last emitted entry and skips
 	// the marker in exclusive mode. So NextMarker==marker indicates no progress.
-	if matchesMarker(response.NextMarker) && len(response.Contents) == 0 && len(response.CommonPrefixes) == 0 {
+	if matchesMarker(rawCandidates, response.NextMarker) && len(response.Contents) == 0 && len(response.CommonPrefixes) == 0 {
 		response.NextMarker = ""
 		response.IsTruncated = false
 	}
@@ -380,6 +378,9 @@ type listObjectsRequest struct {
 	maxKeys         uint16
 	encodingTypeUrl bool
 	fetchOwner      bool
+	// userMetadata, set by ListObjectsV2 metadata=true, gives a listed
+	// object's UserMetadata from its key and entry.
+	userMetadata func(key string, entry *filer_pb.Entry) *ListUserMetadata
 }
 
 func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsRequest) (response ListBucketResult, err error) {
@@ -398,6 +399,19 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 	if requestDir != "" {
 		reqDir = fmt.Sprintf("%s%s", bucketPrefix, requestDir)
 	}
+	// listItem builds the page item for entry in dir, with the object's metadata
+	// when the request asked for it.
+	listItem := func(entry *filer_pb.Entry, dir, dirName, entryName string, isDirectory bool) ListEntry {
+		item := newListEntry(s3a, entry, "", dirName, entryName, bucketPrefix, fetchOwner, isDirectory, false)
+		if req.userMetadata != nil {
+			key := fmt.Sprintf("%s/%s", dir, entry.Name)[len(bucketPrefix):]
+			if isDirectory {
+				key += "/"
+			}
+			item.UserMetadata = req.userMetadata(key, entry)
+		}
+		return item
+	}
 
 	var contents []ListEntry
 	var commonPrefixes []PrefixEntry
@@ -406,6 +420,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 	cursor := &ListingCursor{
 		maxKeys:               maxKeys,
 		prefixEndsOnDelimiter: prefixEndsOnDelimiter,
+		readVersionFiles:      req.userMetadata != nil,
 	}
 
 	// Special case: when maxKeys = 0, return empty results immediately with IsTruncated=false
@@ -442,6 +457,11 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		*cursor = ListingCursor{
 			maxKeys:               maxKeys,
 			prefixEndsOnDelimiter: prefixEndsOnDelimiter,
+			readVersionFiles:      req.userMetadata != nil,
+		}
+		if delimiter != "/" {
+			cursor.prefetch = newListPrefetcher(ctx, client, maxKeys)
+			defer cursor.prefetch.close()
 		}
 
 		var lastEntryWasCommonPrefix bool
@@ -456,12 +476,26 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 		var lastPrefixConfirmed bool
 
 		// Hoist versioning check out of per-entry callback
-		versioningState, _ := s3a.getVersioningState(bucket)
+		versioningState, versioningErr := s3a.getVersioningState(bucket)
 		// Suspending versioning keeps the .versions directories already written, so both
 		// states can emit a key twice (base-path null object plus its .versions sibling)
 		// and can hold a directory whose objects are all gone from the current-version view.
 		versioningConfigured := versioningState != ""
 		cursor.hideDeletedPrefixes = versioningConfigured
+
+		if delimiter == "" && versioningErr == nil && !versioningConfigured {
+			page, ok, listErr := s3a.listRecursiveFromStore(ctx, client, listObjectsRequest{
+				bucket: bucket, prefix: originalPrefix, marker: originalMarker, requestMarker: requestMarker,
+				maxKeys: maxKeys, encodingTypeUrl: encodingTypeUrl, fetchOwner: fetchOwner, userMetadata: req.userMetadata,
+			})
+			if listErr != nil {
+				return listErr
+			}
+			if ok {
+				response = page
+				return nil
+			}
+		}
 
 		// Helper function to handle dedup/append logic
 		appendOrDedup := func(newEntry ListEntry) {
@@ -470,8 +504,9 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				// them ("k.bak" lists between "k" and "k.versions"), so the base entry is
 				// found by scanning back through the page and a late resolution is
 				// inserted where it keeps the page sorted, not at the end.
+				newKey := listEntryRawKey(newEntry.Key, encodingTypeUrl)
 				insertAt := len(contents)
-				for insertAt > 0 && contents[insertAt-1].Key > newEntry.Key {
+				for insertAt > 0 && listEntryRawKey(contents[insertAt-1].Key, encodingTypeUrl) > newKey {
 					insertAt--
 				}
 				if insertAt > 0 && contents[insertAt-1].Key == newEntry.Key {
@@ -570,7 +605,8 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			dropPendingNull(dir, name)
 			dirName, entryName, _ := entryUrlEncode(dir, name, encodingTypeUrl)
 			key := fmt.Sprintf("%s/%s", dirName, entryName)[len(bucketPrefix):]
-			for i := len(contents) - 1; i >= 0 && contents[i].Key >= key; i-- {
+			rawKey := listEntryRawKey(key, encodingTypeUrl)
+			for i := len(contents) - 1; i >= 0 && listEntryRawKey(contents[i].Key, encodingTypeUrl) >= rawKey; i-- {
 				if contents[i].Key == key {
 					contents = append(contents[:i], contents[i+1:]...)
 					cursor.maxKeys++
@@ -594,7 +630,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				return fmt.Errorf("settle null object %s/%s: %w", p.dir, p.name, err)
 			}
 			fullObjectPath := strings.TrimPrefix(p.dir+"/"+p.name, bucketPrefix)
-			latest, lerr := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, versionsEntry)
+			latest, lerr := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, versionsEntry, !cursor.readVersionFiles)
 			switch {
 			case lerr == nil:
 				if prefix := prefixForKey(p.dir, p.name); prefix != "" {
@@ -605,7 +641,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 					}
 				} else {
 					dirName, entryName, _ := entryUrlEncode(p.dir, latest.Name, encodingTypeUrl)
-					appendOrDedup(newListEntry(s3a, latest, "", dirName, entryName, bucketPrefix, fetchOwner, false, false))
+					appendOrDedup(listItem(latest, p.dir, dirName, entryName, false))
 				}
 			case errors.Is(lerr, ErrDeleteMarker), errors.Is(lerr, filer_pb.ErrNotFound):
 				cursor.retractEntry(p.dir, p.name)
@@ -643,6 +679,92 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 				}
 			}
 			return nil
+		}
+
+		// A key's .versions folder streams after the longer keys it prefixes:
+		// "a.pom.versions" follows "a.pom.sha1.versions" although the key "a.pom"
+		// sorts before "a.pom.sha1". A page truncated in between has not seen such
+		// a key, and it can only be a proper prefix of the page's last item, so each
+		// candidate is looked up. Every key found pushes the last item off the page,
+		// and the next page resumes from the last key kept rather than from the
+		// folder name, which would skip the keys sorting between the two.
+		addLateVersionedKeys := func(walkMarker string) (string, error) {
+			lastItem := func() (key string, isPrefix bool, index int) {
+				for i, c := range contents {
+					if k := listEntryRawKey(c.Key, encodingTypeUrl); k > key {
+						key, isPrefix, index = k, false, i
+					}
+				}
+				for i, p := range commonPrefixes {
+					if p.Prefix > key {
+						key, isPrefix, index = p.Prefix, true, i
+					}
+				}
+				return
+			}
+			last, _, _ := lastItem()
+			if last == "" {
+				return walkMarker, nil
+			}
+			added := 0
+			for i := 1; i < len(last); i++ {
+				key := last[:i]
+				if strings.HasSuffix(key, "/") || key+s3_constants.VersionsFolder <= last || key <= requestMarker || !strings.HasPrefix(key, originalPrefix) {
+					continue
+				}
+				dir, base := toDirAndName(key)
+				fullDir := strings.TrimSuffix(bucketPrefix, "/")
+				if dir != "" {
+					fullDir = bucketPrefix + dir
+				}
+				if prefixForKey(fullDir, base) != "" {
+					continue
+				}
+				listed := false
+				for _, c := range contents {
+					if listEntryRawKey(c.Key, encodingTypeUrl) == key {
+						listed = true
+						break
+					}
+				}
+				if listed {
+					continue
+				}
+				versionsEntry, err := s3a.getEntry(fullDir, base+s3_constants.VersionsFolder)
+				if err != nil {
+					if errors.Is(err, filer_pb.ErrNotFound) || status.Code(err) == codes.NotFound {
+						continue
+					}
+					return "", fmt.Errorf("look up %s/%s%s: %w", fullDir, base, s3_constants.VersionsFolder, err)
+				}
+				latest, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, key, versionsEntry, !cursor.readVersionFiles)
+				if err != nil {
+					if errors.Is(err, ErrDeleteMarker) || errors.Is(err, filer_pb.ErrNotFound) {
+						continue
+					}
+					return "", fmt.Errorf("resolve %s: %w", key, err)
+				}
+				dirName, entryName, _ := entryUrlEncode(fullDir, latest.Name, encodingTypeUrl)
+				newEntry := listItem(latest, fullDir, dirName, entryName, false)
+				contents = append(contents, newEntry)
+				added++
+			}
+			if added == 0 && !strings.HasSuffix(walkMarker, s3_constants.VersionsFolder) {
+				return walkMarker, nil
+			}
+			// Encoded keys do not sort like raw ones ("a%20b-1/x" before "a+b").
+			sort.SliceStable(contents, func(i, j int) bool {
+				return listEntryRawKey(contents[i].Key, encodingTypeUrl) < listEntryRawKey(contents[j].Key, encodingTypeUrl)
+			})
+			for ; added > 0; added-- {
+				if _, isPrefix, index := lastItem(); isPrefix {
+					commonPrefixes = append(commonPrefixes[:index], commonPrefixes[index+1:]...)
+				} else {
+					contents = append(contents[:index], contents[index+1:]...)
+				}
+			}
+			last, _, _ = lastItem()
+			return last, nil
 		}
 
 		for {
@@ -691,7 +813,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 								addCommonPrefix(folded)
 								return
 							}
-							appendOrDedup(newListEntry(s3a, entry, "", dirName, entryName, bucketPrefix, fetchOwner, false, false))
+							appendOrDedup(listItem(entry, dir, dirName, entryName, false))
 							lastEntryWasCommonPrefix = false
 						}
 						// The key and the prefix come off one entry, which a marker names as a
@@ -741,13 +863,13 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 
 						// If no delimiter found in the directory object name, treat it as a regular key
 						if !delimiterFound {
-							newEntry := newListEntry(s3a, entry, "", dirName, entryName, bucketPrefix, fetchOwner, true, false)
+							newEntry := listItem(entry, dir, dirName, entryName, true)
 							appendOrDedup(newEntry)
 							lastEntryWasCommonPrefix = false
 						}
 					} else if entry.IsDirectoryKeyObject() {
 						// No delimiter specified, or delimiter doesn't apply - treat as regular key
-						newEntry := newListEntry(s3a, entry, "", dirName, entryName, bucketPrefix, fetchOwner, true, false)
+						newEntry := listItem(entry, dir, dirName, entryName, true)
 						appendOrDedup(newEntry)
 						lastEntryWasCommonPrefix = false
 						// https://docs.aws.amazon.com/AmazonS3/latest/API/API_ListObjectsV2.html
@@ -830,7 +952,7 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 					}
 					if !delimiterFound {
 						glog.V(4).Infof("Adding file to contents: %s", entryName)
-						newEntry := newListEntry(s3a, entry, "", dirName, entryName, bucketPrefix, fetchOwner, false, false)
+						newEntry := listItem(entry, dir, dirName, entryName, false)
 						appendOrDedup(newEntry)
 						lastEntryWasCommonPrefix = false
 						if versioningConfigured {
@@ -866,6 +988,12 @@ func (s3a *S3ApiServer) listFilerEntries(ctx context.Context, req listObjectsReq
 			} else {
 				// start next loop
 				marker = nextMarker
+			}
+		}
+
+		if cursor.isTruncated && versioningConfigured {
+			if nextMarker, doErr = addLateVersionedKeys(nextMarker); doErr != nil {
+				return doErr
 			}
 		}
 
@@ -916,6 +1044,10 @@ type ListingCursor struct {
 	// probeTotalBudget overrides hiddenProbeTotalBudget for the request-wide probe
 	// ceiling; 0 means use the package default.
 	probeTotalBudget int
+	// readVersionFiles lists a versioned object from its current version's file,
+	// not the pointer cached on its .versions folder, which keeps no type or user
+	// metadata; a metadata=true listing needs them.
+	readVersionFiles bool
 	// retractEntry undoes the listing of a base-path null object once its .versions
 	// sibling reveals that the current version is a delete marker.
 	retractEntry func(dir, name string)
@@ -926,6 +1058,9 @@ type ListingCursor struct {
 	// callback to its plain key; its "<name>/" CommonPrefix is deferred to the
 	// directory's own block position.
 	prefixObjectKeyOnly bool
+	// prefetch reads directories ahead of a recursive walk; nil lists each directory
+	// when the walk enters it.
+	prefetch *listPrefetcher
 }
 
 // excludedMarkerKey returns the key an exclusive marker names that the walk's cutoff no
@@ -1018,6 +1153,18 @@ func toDirAndName(dirAndName string) (dir, name string) {
 	return
 }
 
+// listEntryRawKey undoes entryUrlEncode on a listed key: both escapes encode a
+// literal "+", so a bare "+" can only be a space QueryEscape wrote.
+func listEntryRawKey(key string, encodingTypeUrl bool) string {
+	if !encodingTypeUrl {
+		return key
+	}
+	if raw, err := url.PathUnescape(strings.ReplaceAll(key, "+", " ")); err == nil {
+		return raw
+	}
+	return key
+}
+
 func toParentAndDescendants(dirAndName string) (dir, name string) {
 	sepIndex := strings.Index(dirAndName, "/")
 	if sepIndex >= 0 {
@@ -1082,18 +1229,11 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 
 	// A directory's keys sort at "<name>/" among this level's children, not at
 	// the name itself: siblings like "a-c" and "a.txt" sort before "a/b" while
-	// "a0" sorts after. Start the window at the first child whose block can
-	// still hold keys past the marker — the shortest prefix of the marker
-	// followed by a byte no greater than "/" — and ask for it inclusively, so
-	// a marker-named directory's subtree is reached at all.
+	// "a0" sorts after. Any candidate directory whose prefix sorts before the marker
+	// but whose "<name>/" block extends past the marker is looked up and queued into
+	// pendingDirs below. The main window starts strictly after the marker.
 	startName := marker
-	for i := 0; i < len(marker); i++ {
-		if marker[i] <= '/' {
-			startName = marker[:i]
-			break
-		}
-	}
-	inclusiveStartFrom = startName != ""
+	inclusiveStartFrom = false
 
 	// now marker is also a direct child of dir
 	ctx, cancel := context.WithCancel(ctx)
@@ -1237,9 +1377,40 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		for i < len(pendingDirs) && pendingDirs[i].e.Name+"/" < blockKey {
 			i++
 		}
+		// A backend may echo a marker directory already queued by its lookup.
+		if i < len(pendingDirs) && pendingDirs[i].e.Name == pd.e.Name {
+			return
+		}
 		pendingDirs = append(pendingDirs, pendingDir{})
 		copy(pendingDirs[i+1:], pendingDirs[i:])
 		pendingDirs[i] = pd
+	}
+
+	// Look up candidate directory prefixes that could have their "<name>/" block
+	// sort past the marker or contain the marker, and queue them into pendingDirs.
+	// Only direct children belong here; recursion handles the rest of the marker.
+	if marker != "" {
+		markerName, _, _ := strings.Cut(marker, "/")
+		for i := 1; i <= len(markerName); i++ {
+			if i == len(markerName) || markerName[i] <= '/' {
+				candidate := markerName[:i]
+				blockKey := candidate + "/"
+				if strings.HasPrefix(candidate, prefix) && (blockKey > marker || strings.HasPrefix(marker, blockKey)) {
+					resp, lookupErr := filer_pb.LookupEntry(ctx, client, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: candidate})
+					if errors.Is(lookupErr, filer_pb.ErrNotFound) {
+						continue
+					}
+					if lookupErr != nil {
+						return "", fmt.Errorf("lookup marker candidate %s/%s: %w", dir, candidate, lookupErr)
+					}
+					entry := resp.Entry
+					if listWalkDescends(entry) {
+						matchedPrefixDir := cursor.prefixEndsOnDelimiter && entry.Name == prefix
+						queueDir(pendingDir{e: entry, matchedPrefixDir: matchedPrefixDir})
+					}
+				}
+			}
+		}
 	}
 
 	// Entries that emit nothing (empty directories, the .uploads folder, the marker
@@ -1255,13 +1426,35 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 			InclusiveStartFrom: inclusiveStartFrom,
 		}
 
-		stream, listErr := client.ListEntries(ctx, request)
-		if listErr != nil {
-			if errors.Is(listErr, filer_pb.ErrNotFound) {
+		var stream listEntriesStream
+		windowLimit := request.Limit
+		// A trailing-slash prefix names one directory, the only entry this level
+		// lists; a file of that name lists nothing. Looking the name up spares
+		// listing every sibling it prefixes, which a SQL store answers by scanning
+		// the rest of the directory.
+		if cursor.prefixEndsOnDelimiter && prefix != "" && startName == "" {
+			if resp, lookupErr := client.LookupDirectoryEntry(ctx, &filer_pb.LookupDirectoryEntryRequest{Directory: dir, Name: prefix}); lookupErr == nil && resp.GetEntry() != nil {
+				stream = &listWindow{entries: []*filer_pb.Entry{resp.Entry}}
+			}
+		}
+		if stream == nil {
+			if entries, limit, ok := cursor.prefetch.take(request); ok {
+				stream, windowLimit = &listWindow{entries: entries}, limit
+			}
+		}
+		if stream == nil {
+			onlyPrefix := cursor.prefixEndsOnDelimiter
+			var listErr error
+			stream, listErr = cursor.prefetch.list(ctx, client, request, func(entry *filer_pb.Entry) bool {
+				return listWalkDescends(entry) && entry.Name+"/" > marker && (!onlyPrefix || entry.Name == prefix)
+			})
+			if listErr != nil {
+				if errors.Is(listErr, filer_pb.ErrNotFound) {
+					return
+				}
+				err = fmt.Errorf("list entries %+v: %w", request, listErr)
 				return
 			}
-			err = fmt.Errorf("list entries %+v: %w", request, listErr)
-			return
 		}
 
 		var entriesReceived uint32
@@ -1391,16 +1584,26 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 						fullObjectPath = bucketRelativePath + "/" + baseObjectName
 					}
 					// Use metadata from the already-fetched .versions directory entry
-					if latestVersionEntry, err := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry); err == nil {
+					if latestVersionEntry, latestErr := s3a.getLatestVersionEntryFromDirectoryEntry(bucket, fullObjectPath, entry, !cursor.readVersionFiles); latestErr == nil {
 						eachEntryFn(dir, latestVersionEntry)
-					} else if errors.Is(err, ErrDeleteMarker) {
+					} else if errors.Is(latestErr, ErrDeleteMarker) {
 						// The current version is a delete marker, so a null object listed
 						// for the base path just before this directory is stale.
 						if cursor.retractEntry != nil {
 							cursor.retractEntry(dir, baseObjectName)
 						}
+					} else if errors.Is(latestErr, filer_pb.ErrNotFound) || status.Code(latestErr) == codes.NotFound {
+						// Nothing current remains, so a null object listed just before
+						// this directory is stale, as settlePendingNull also finds.
+						if cursor.retractEntry != nil {
+							cursor.retractEntry(dir, baseObjectName)
+						}
+						glog.V(2).Infof("Skipping versioned object %s: %v", fullObjectPath, latestErr)
 					} else {
-						glog.V(2).Infof("Skipping versioned object %s due to error: %v", fullObjectPath, err)
+						// Skipping on any other failure would answer a page that silently
+						// lacks the key; fail the listing so the client retries it.
+						err = fmt.Errorf("resolve %s: %w", fullObjectPath, latestErr)
+						return
 					}
 					continue
 				}
@@ -1426,13 +1629,31 @@ func (s3a *S3ApiServer) doListFilerEntries(ctx context.Context, client filer_pb.
 		if cursor.isTruncated || stopped {
 			return
 		}
-		if entriesReceived < request.Limit {
+		if entriesReceived < windowLimit {
 			err = flushDirs("")
 			return
 		}
 		startName = lastEntryName
 		inclusiveStartFrom = false
 	}
+}
+
+type listEntriesStream interface {
+	Recv() (*filer_pb.ListEntriesResponse, error)
+}
+
+// listWindow serves entries already in hand the way a ListEntries stream does.
+type listWindow struct {
+	entries []*filer_pb.Entry
+}
+
+func (w *listWindow) Recv() (*filer_pb.ListEntriesResponse, error) {
+	if len(w.entries) == 0 {
+		return nil, io.EOF
+	}
+	entry := w.entries[0]
+	w.entries = w.entries[1:]
+	return &filer_pb.ListEntriesResponse{Entry: entry}, nil
 }
 
 // hiddenProbePageSize is the window one probe request asks the filer for.
@@ -1580,7 +1801,17 @@ func getListObjectsV2Args(values url.Values) (prefix, startAfter, delimiter stri
 	token = OptionalString{set: values.Has("continuation-token"), string: values.Get("continuation-token")}
 	startAfter = values.Get("start-after")
 	delimiter = values.Get("delimiter")
-	encodingTypeUrl = values.Get("encoding-type") == s3.EncodingTypeUrl
+	if !validListParams(prefix, startAfter) {
+		errCode = s3err.ErrInvalidArgument
+		return
+	}
+	if !validListParams(decodeListContinuationToken(token.string)) {
+		errCode = s3err.ErrInvalidContinuationToken
+		return
+	}
+	if encodingTypeUrl, errCode = parseEncodingType(values); errCode != s3err.ErrNone {
+		return
+	}
 	maxkeys, errCode = parseMaxKeys(values.Get("max-keys"))
 	if errCode != s3err.ErrNone {
 		return
@@ -1595,7 +1826,13 @@ func getListObjectsV1Args(values url.Values) (prefix, marker, delimiter string, 
 	prefix = values.Get("prefix")
 	marker = values.Get("marker")
 	delimiter = values.Get("delimiter")
-	encodingTypeUrl = values.Get("encoding-type") == "url"
+	if !validListParams(prefix, decodeListContinuationToken(marker)) {
+		errCode = s3err.ErrInvalidArgument
+		return
+	}
+	if encodingTypeUrl, errCode = parseEncodingType(values); errCode != s3err.ErrNone {
+		return
+	}
 	maxkeys, errCode = parseMaxKeys(values.Get("max-keys"))
 	if errCode != s3err.ErrNone {
 		return
@@ -1603,6 +1840,29 @@ func getListObjectsV1Args(values url.Values) (prefix, marker, delimiter string, 
 	allowUnordered = values.Get("allow-unordered") == "true"
 	errCode = s3err.ErrNone
 	return
+}
+
+// validListParams reports whether every listing parameter is valid UTF-8, the
+// only form a filer request can carry.
+func validListParams(params ...string) bool {
+	for _, p := range params {
+		if !utf8.ValidString(p) {
+			return false
+		}
+	}
+	return true
+}
+
+// parseEncodingType reports whether encoding-type=url was requested. AWS
+// accepts no other encoding and answers anything else with InvalidArgument.
+func parseEncodingType(values url.Values) (bool, s3err.ErrorCode) {
+	switch values.Get("encoding-type") {
+	case "":
+		return false, s3err.ErrNone
+	case s3.EncodingTypeUrl:
+		return true, s3err.ErrNone
+	}
+	return false, s3err.ErrInvalidEncodingMethod
 }
 
 // parseMaxKeys parses the max-keys query parameter. Like AWS S3, any integer in

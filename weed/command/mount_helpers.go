@@ -117,3 +117,10 @@ func wholeCacheSizeOrZero(p *int64) int64 {
 	}
 	return *p
 }
+
+func intOrZero(p *int) int {
+	if p == nil {
+		return 0
+	}
+	return *p
+}

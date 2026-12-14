@@ -147,6 +147,7 @@ func buildSeaweedFileSystem(option *MountOptions, p fileSystemParams) *mount.WFS
 		SharedChunkCacheDir:         peerStringOrEmpty(option.sharedChunkCacheDir),
 		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
 		WholeCacheSizeMBForRead:     wholeCacheSizeOrZero(option.wholeCacheSizeMB),
+		CacheMinFreePercent:         intOrZero(option.cacheMinFreePercent),
 		CacheDirForWrite:            p.cacheDirForWrite,
 		WriteBufferSizeMB:           *option.writeBufferSizeMB,
 		CacheMetaTTlSec:             *option.cacheMetaTtlSec,
@@ -283,6 +284,9 @@ func windowsVolumeLabel(option *MountOptions, dir string) string {
 func configureMountMemory(option *MountOptions) error {
 	if option.readerCacheSizeMB != nil && (*option.readerCacheSizeMB <= 0 || *option.readerCacheSizeMB > math.MaxInt64>>20) {
 		return fmt.Errorf("readerCacheSizeMB must be positive and fit in an int64 byte budget")
+	}
+	if option.cacheMinFreePercent != nil && (*option.cacheMinFreePercent < 0 || *option.cacheMinFreePercent > 99) {
+		return fmt.Errorf("cacheMinFreePercent must be between 0 and 99")
 	}
 	if option.memoryLimitMB != nil {
 		if *option.memoryLimitMB < 0 || *option.memoryLimitMB > math.MaxInt64>>20 {

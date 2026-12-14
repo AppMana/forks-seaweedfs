@@ -2,6 +2,7 @@ package chunk_cache
 
 import (
 	"fmt"
+	"math"
 	"math/rand/v2"
 	"os"
 	"path/filepath"
@@ -12,11 +13,15 @@ import (
 	"time"
 
 	"github.com/seaweedfs/seaweedfs/weed/glog"
+	"github.com/seaweedfs/seaweedfs/weed/stats"
 	"github.com/seaweedfs/seaweedfs/weed/storage"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 )
 
-const mtimeTouchInterval = 30 * time.Second
+const (
+	mtimeTouchInterval     = 30 * time.Second
+	diskUsageCacheInterval = time.Second
+)
 
 type sharedChunkMeta struct {
 	relPath    string
@@ -48,6 +53,47 @@ type SharedDiskCacheLayer struct {
 	retryAfter         time.Time
 	work               sync.WaitGroup
 	readDir            func(string) ([]os.DirEntry, error)
+	diskUsage          func(string) (uint64, uint64, bool)
+	minFreePercent     int
+	lastDiskCheck      time.Time
+	dynamicWholeLimit  int64
+	hasDynamicLimit    bool
+}
+
+func defaultDiskUsage(dir string) (uint64, uint64, bool) {
+	disk := stats.NewDiskStatus(dir)
+	if disk == nil || disk.All == 0 {
+		return 0, 0, false
+	}
+	return disk.All, disk.Free, true
+}
+
+func reserveBytesForPercent(allBytes uint64, minFreePercent int) uint64 {
+	if minFreePercent <= 0 {
+		return 0
+	}
+	if minFreePercent >= 100 {
+		return allBytes
+	}
+	return (allBytes/100)*uint64(minFreePercent) + ((allBytes%100)*uint64(minFreePercent))/100
+}
+
+func computeDynamicWholeLimit(allBytes, freeBytes uint64, wholeUsedBytes int64, minFreePercent int) int64 {
+	reserve := reserveBytesForPercent(allBytes, minFreePercent)
+	avail := uint64(max(int64(0), wholeUsedBytes))
+	if freeBytes <= math.MaxUint64-avail {
+		avail += freeBytes
+	} else {
+		avail = math.MaxUint64
+	}
+	if avail <= reserve {
+		return 0
+	}
+	diff := avail - reserve
+	if diff > math.MaxInt64 {
+		return math.MaxInt64
+	}
+	return int64(diff)
 }
 
 func NewSharedDiskCacheLayer(dir string, scopeID string, scopeLimitBytes int64, wholeLimitBytes int64) *SharedDiskCacheLayer {
@@ -65,6 +111,7 @@ func NewSharedDiskCacheLayer(dir string, scopeID string, scopeLimitBytes int64, 
 		wholeLimitBytes: wholeLimitBytes,
 		scopeEntries:    make(map[string]*sharedChunkMeta),
 		readDir:         os.ReadDir,
+		diskUsage:       defaultDiskUsage,
 	}
 	_, layer.wholeUsedBytes, _ = layer.diskEntries()
 	layer.lastScan = time.Now()
@@ -228,6 +275,28 @@ func (l *SharedDiskCacheLayer) setChunk(fid *needle.FileId, dataWithHeader []byt
 	l.recordScopeEntry(relPath, size, time.Now(), true)
 }
 
+func (l *SharedDiskCacheLayer) wholeLimitLocked(now time.Time, force bool) (int64, bool) {
+	if l.minFreePercent <= 0 || l.diskUsage == nil {
+		return l.wholeLimitBytes, l.wholeLimitBytes > 0
+	}
+	if force || l.lastDiskCheck.IsZero() || now.Sub(l.lastDiskCheck) >= diskUsageCacheInterval {
+		allBytes, freeBytes, ok := l.diskUsage(l.dir)
+		l.lastDiskCheck = now
+		if ok && allBytes > 0 {
+			l.dynamicWholeLimit = computeDynamicWholeLimit(allBytes, freeBytes, l.wholeUsedBytes, l.minFreePercent)
+			l.hasDynamicLimit = true
+		}
+	}
+	if l.hasDynamicLimit {
+		limit := l.dynamicWholeLimit
+		if l.wholeLimitBytes > 0 && l.wholeLimitBytes < limit {
+			limit = l.wholeLimitBytes
+		}
+		return limit, true
+	}
+	return l.wholeLimitBytes, l.wholeLimitBytes > 0
+}
+
 // Cache persistence is best effort while maintenance is pending. Reservations
 // bound concurrent writers without making readers wait for directory I/O.
 func (l *SharedDiskCacheLayer) beginWrite(size int64) bool {
@@ -236,8 +305,9 @@ func (l *SharedDiskCacheLayer) beginWrite(size int64) bool {
 	if l.closed || l.maintenancePending {
 		return false
 	}
+	wholeLimit, wholeLimited := l.wholeLimitLocked(time.Now(), false)
 	if cacheAtLimit(l.scopeUsedBytes+l.reservedBytes, l.scopeLimitBytes) ||
-		cacheAtLimit(l.wholeUsedBytes+l.reservedBytes, l.wholeLimitBytes) {
+		cacheLimitReached(l.wholeUsedBytes+l.reservedBytes, wholeLimit, wholeLimited) {
 		l.requestMaintenanceLocked()
 		return false
 	}
@@ -266,7 +336,8 @@ func (l *SharedDiskCacheLayer) recordScopeEntry(relPath string, size int64, now 
 	}
 	l.scopeEntries[relPath] = &sharedChunkMeta{relPath: relPath, size: size, lastAccess: now}
 	l.scopeUsedBytes += size
-	if cacheAtLimit(l.scopeUsedBytes, l.scopeLimitBytes) || cacheAtLimit(l.wholeUsedBytes, l.wholeLimitBytes) || time.Since(l.lastScan) >= 30*time.Second {
+	wholeLimit, wholeLimited := l.wholeLimitLocked(now, false)
+	if cacheAtLimit(l.scopeUsedBytes, l.scopeLimitBytes) || cacheLimitReached(l.wholeUsedBytes, wholeLimit, wholeLimited) || time.Since(l.lastScan) >= 30*time.Second {
 		l.requestMaintenanceLocked()
 	}
 }
@@ -291,9 +362,11 @@ func (l *SharedDiskCacheLayer) startMaintenanceLocked() {
 		l.mu.Lock()
 		l.maintenancePending = false
 		l.maintenanceRunning = false
-		l.lastScan = time.Now()
-		if err != nil || cacheAtLimit(l.scopeUsedBytes, l.scopeLimitBytes) || cacheAtLimit(l.wholeUsedBytes, l.wholeLimitBytes) {
-			l.retryAfter = time.Now().Add(time.Second)
+		now := time.Now()
+		l.lastScan = now
+		wholeLimit, wholeLimited := l.wholeLimitLocked(now, false)
+		if err != nil || cacheAtLimit(l.scopeUsedBytes, l.scopeLimitBytes) || cacheLimitReached(l.wholeUsedBytes, wholeLimit, wholeLimited) {
+			l.retryAfter = now.Add(time.Second)
 		}
 		l.mu.Unlock()
 	}()
@@ -356,6 +429,10 @@ func (l *SharedDiskCacheLayer) diskEntries() ([]sharedDiskEntry, int64, error) {
 
 func cacheAtLimit(used, limit int64) bool { return limit > 0 && used >= limit }
 
+func cacheLimitReached(used, limit int64, limited bool) bool {
+	return limited && used >= limit
+}
+
 func cacheLowWatermark(limit int64) int64 { return limit - limit/10 }
 
 func (l *SharedDiskCacheLayer) maintain() error {
@@ -370,6 +447,7 @@ func (l *SharedDiskCacheLayer) maintain() error {
 	}
 	l.mu.Lock()
 	l.wholeUsedBytes = total
+	wholeLimit, wholeLimited := l.wholeLimitLocked(time.Now(), true)
 	var scope []sharedDiskEntry
 	l.scopeUsedBytes = 0
 	for path, meta := range l.scopeEntries {
@@ -382,7 +460,7 @@ func (l *SharedDiskCacheLayer) maintain() error {
 		}
 	}
 	scopeFull := cacheAtLimit(l.scopeUsedBytes, l.scopeLimitBytes)
-	wholeFull := cacheAtLimit(total, l.wholeLimitBytes)
+	wholeFull := total > 0 && cacheLimitReached(total, wholeLimit, wholeLimited)
 	l.mu.Unlock()
 	if scopeFull {
 		slices.SortFunc(scope, func(a, b sharedDiskEntry) int { return a.modTime.Compare(b.modTime) })
@@ -390,7 +468,7 @@ func (l *SharedDiskCacheLayer) maintain() error {
 	}
 	if wholeFull {
 		slices.SortFunc(files, func(a, b sharedDiskEntry) int { return a.modTime.Compare(b.modTime) })
-		l.evict(files, cacheLowWatermark(l.wholeLimitBytes), false, started)
+		l.evict(files, cacheLowWatermark(wholeLimit), false, started)
 	}
 	return nil
 }
@@ -434,6 +512,20 @@ func (l *SharedDiskCacheLayer) evict(files []sharedDiskEntry, target int64, scop
 		}
 		l.mu.Unlock()
 	}
+}
+
+func (l *SharedDiskCacheLayer) setMinFreePercent(minFreePercent int) {
+	if minFreePercent < 0 {
+		minFreePercent = 0
+	}
+	if minFreePercent > 99 {
+		minFreePercent = 99
+	}
+	l.mu.Lock()
+	l.minFreePercent = minFreePercent
+	l.lastDiskCheck = time.Time{}
+	l.hasDynamicLimit = false
+	l.mu.Unlock()
 }
 
 func (l *SharedDiskCacheLayer) shutdown() {

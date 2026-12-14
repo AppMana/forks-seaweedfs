@@ -37,3 +37,13 @@ func TestConfigureMountMemoryRuntimeLimit(t *testing.T) {
 		}
 	}
 }
+
+func TestConfigureMountCacheMinFreePercent(t *testing.T) {
+	for _, pct := range []int{-1, 0, 20, 99, 100, 150} {
+		err := configureMountMemory(&MountOptions{cacheMinFreePercent: &pct})
+		valid := pct >= 0 && pct <= 99
+		if (err == nil) != valid {
+			t.Errorf("pct=%d: err=%v, want valid=%v", pct, err, valid)
+		}
+	}
+}

@@ -82,6 +82,13 @@ func NewSharedTieredChunkCache(maxEntries int64, sharedDir string, scopeID strin
 	return c
 }
 
+func (c *TieredChunkCache) SetMinFreePercent(minFreePercent int) {
+	if c == nil || c.sharedDisk == nil {
+		return
+	}
+	c.sharedDisk.setMinFreePercent(minFreePercent)
+}
+
 func (c *TieredChunkCache) SetOnCacheChunk(fn func(fileId string)) {
 	if c == nil {
 		return

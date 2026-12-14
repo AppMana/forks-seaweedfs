@@ -214,6 +214,7 @@ func RunMountWindows(option *MountOptions, umask os.FileMode) bool {
 		SharedChunkCacheDir:         peerStringOrEmpty(option.sharedChunkCacheDir),
 		CacheSizeMBForRead:          *option.cacheSizeMBForRead,
 		WholeCacheSizeMBForRead:     wholeCacheSizeOrZero(option.wholeCacheSizeMB),
+		CacheMinFreePercent:         intOrZero(option.cacheMinFreePercent),
 		CacheDirForWrite:            cacheDirForWrite,
 		WriteBufferSizeMB:           *option.writeBufferSizeMB,
 		CacheMetaTTlSec:             *option.cacheMetaTtlSec,

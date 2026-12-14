@@ -159,6 +159,81 @@ func TestSharedCacheConcurrentMaintenanceAndReads(t *testing.T) {
 	}
 }
 
+func TestSharedCacheMinFreePercentEvictsOnExternalDiskPressureAndRecovers(t *testing.T) {
+	c := NewSharedTieredChunkCache(0, t.TempDir(), "test", 64, 64, 1024)
+	c.onDiskCacheSizeLimit0 = 0
+	defer c.Shutdown()
+
+	const diskTotal = uint64(100 * 1024) // 100 KiB total; 20% reserve = 20 KiB
+	var externalUsed atomic.Uint64
+	externalUsed.Store(30 * 1024) // 30 KiB external -> up to 50 KiB available to cache
+	c.sharedDisk.diskUsage = func(string) (uint64, uint64, bool) {
+		_, cacheBytes, _ := c.sharedDisk.diskEntries()
+		used := externalUsed.Load() + uint64(max(int64(0), cacheBytes))
+		if used >= diskTotal {
+			return diskTotal, 0, true
+		}
+		return diskTotal, diskTotal - used, true
+	}
+	c.SetMinFreePercent(20)
+
+	chunk := bytes.Repeat([]byte("m"), 10*1024-cacheHeaderSize) // 10 KiB on disk
+	for i := 1; i <= 4; i++ {
+		c.SetChunk(fmt.Sprintf("1,%02x00000001", i), chunk)
+		c.sharedDisk.work.Wait()
+	}
+	_, total, err := c.sharedDisk.diskEntries()
+	if err != nil || total != 40*1024 {
+		t.Fatalf("expected 40 KiB cached before external pressure, got %d (err=%v)", total, err)
+	}
+
+	// External workload grows from 30 KiB to 60 KiB, leaving only 20 KiB budget
+	// above the 20 KiB min-free reserve while cache still holds 40 KiB.
+	externalUsed.Store(60 * 1024)
+	c.sharedDisk.mu.Lock()
+	c.sharedDisk.lastDiskCheck = time.Time{}
+	c.sharedDisk.retryAfter = time.Time{}
+	c.sharedDisk.mu.Unlock()
+
+	// Next write attempt must be refused and trigger eviction down below 20 KiB.
+	c.SetChunk("1,0500000001", chunk)
+	c.sharedDisk.work.Wait()
+	if sharedDiskHasChunk(c, "1,0500000001") {
+		t.Fatal("persisted new chunk while filesystem was below minFreePercent")
+	}
+	_, total, err = c.sharedDisk.diskEntries()
+	if err != nil || total > 20*1024 {
+		t.Fatalf("expected eviction down to <= 20 KiB after external disk fill, got %d (err=%v)", total, err)
+	}
+
+	// External workload completely exceeds 80% on its own (85 KiB used).
+	externalUsed.Store(85 * 1024)
+	c.sharedDisk.mu.Lock()
+	c.sharedDisk.lastDiskCheck = time.Time{}
+	c.sharedDisk.retryAfter = time.Time{}
+	c.sharedDisk.mu.Unlock()
+
+	c.SetChunk("1,0600000001", chunk)
+	c.sharedDisk.work.Wait()
+	_, total, err = c.sharedDisk.diskEntries()
+	if err != nil || total != 0 {
+		t.Fatalf("expected cache to drain to 0 when external usage leaves <20%% free, got %d (err=%v)", total, err)
+	}
+
+	// External workload drops back to 20 KiB; cache expands dynamically without remounting.
+	externalUsed.Store(20 * 1024)
+	c.sharedDisk.mu.Lock()
+	c.sharedDisk.lastDiskCheck = time.Time{}
+	c.sharedDisk.retryAfter = time.Time{}
+	c.sharedDisk.mu.Unlock()
+
+	c.SetChunk("1,0700000001", chunk)
+	c.sharedDisk.work.Wait()
+	if !sharedDiskHasChunk(c, "1,0700000001") {
+		t.Fatal("expected cache writes to resume once free space recovered above minFreePercent")
+	}
+}
+
 func sharedDiskHasChunk(c *TieredChunkCache, id string) bool {
 	fid, _ := needle.ParseFileIdFromString(id)
 	return c.sharedDisk.hasChunk(fid)

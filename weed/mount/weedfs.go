@@ -58,6 +58,7 @@ type Option struct {
 	SharedChunkCacheDir         string
 	CacheSizeMBForRead          int64
 	WholeCacheSizeMBForRead     int64
+	CacheMinFreePercent         int
 	CacheDirForWrite            string
 	WriteBufferSizeMB           int64
 	CacheMetaTTlSec             int
@@ -355,6 +356,7 @@ func NewSeaweedFileSystem(option *Option) *WFS {
 			wholeCacheMB,
 			1024*1024,
 		)
+		wfs.chunkCache.SetMinFreePercent(option.CacheMinFreePercent)
 	}
 	wholeReaderLimit := option.ConcurrentReaders * 2
 	if wholeReaderLimit < 32 {

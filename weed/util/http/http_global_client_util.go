@@ -102,6 +102,10 @@ func Get(url string) ([]byte, bool, error) {
 }
 
 func GetAuthenticated(ctx context.Context, url, jwt string) ([]byte, bool, error) {
+	return getAuthenticated(ctx, url, jwt, nil)
+}
+
+func getAuthenticated(ctx context.Context, url, jwt string, progress *chunkProgress) ([]byte, bool, error) {
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, true, err
@@ -118,22 +122,28 @@ func GetAuthenticated(ctx context.Context, url, jwt string) ([]byte, bool, error
 	}
 	recordReachable(request.URL.Host)
 	defer CloseResponse(response)
+	progress.answer()
 
 	if response.StatusCode >= 400 {
 		retryable := response.StatusCode >= 500
 		return nil, retryable, StatusError(url, response)
 	}
 
-	var reader io.ReadCloser
+	var body io.Reader = response.Body
+	if progress != nil {
+		body = progressReader{reader: response.Body, progress: progress}
+	}
+	var reader io.Reader
 	switch response.Header.Get("Content-Encoding") {
 	case "gzip":
-		reader, err = gzip.NewReader(response.Body)
-		if err != nil {
-			return nil, true, err
+		gz, gzErr := gzip.NewReader(body)
+		if gzErr != nil {
+			return nil, true, gzErr
 		}
-		defer reader.Close()
+		defer gz.Close()
+		reader = gz
 	default:
-		reader = response.Body
+		reader = body
 	}
 
 	b, err := io.ReadAll(reader)
@@ -314,7 +324,7 @@ func ReadUrl(ctx context.Context, fileUrl string, cipherKey []byte, isContentCom
 		var n int
 		_, err := readEncryptedUrl(ctx, fileUrl, "", cipherKey, isContentCompressed, isFullChunk, offset, size, func(data []byte) {
 			n = copy(buf, data)
-		})
+		}, nil)
 		return int64(n), err
 	}
 
@@ -381,8 +391,13 @@ func ReadUrl(ctx context.Context, fileUrl string, cipherKey []byte, isContentCom
 }
 
 func ReadUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentGzipped bool, isFullChunk bool, offset int64, size int, fn func(data []byte)) (retryable bool, err error) {
+	return readUrlAsStream(ctx, fileUrl, jwt, cipherKey, isContentGzipped, isFullChunk, offset, size, fn, nil)
+}
+
+// readUrlAsStream is ReadUrlAsStream reporting to progress what arrives.
+func readUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentGzipped bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (retryable bool, err error) {
 	if cipherKey != nil {
-		return readEncryptedUrl(ctx, fileUrl, jwt, cipherKey, isContentGzipped, isFullChunk, offset, size, fn)
+		return readEncryptedUrl(ctx, fileUrl, jwt, cipherKey, isContentGzipped, isFullChunk, offset, size, fn, progress)
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fileUrl, nil)
@@ -407,6 +422,7 @@ func ReadUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 	}
 	recordReachable(req.URL.Host)
 	defer CloseResponse(r)
+	progress.answer()
 	if r.StatusCode >= 400 {
 		if r.StatusCode == http.StatusNotFound {
 			return true, fmt.Errorf("%s: %s: %w", fileUrl, r.Status, ErrNotFound)
@@ -418,17 +434,22 @@ func ReadUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 		return retryable, StatusError(fileUrl, r)
 	}
 
-	var reader io.ReadCloser
+	var raw io.Reader = r.Body
+	if progress != nil {
+		raw = progressReader{reader: r.Body, progress: progress}
+	}
+	var reader io.Reader
 	contentEncoding := r.Header.Get("Content-Encoding")
 	switch contentEncoding {
 	case "gzip":
-		reader, err = gzip.NewReader(r.Body)
-		if err != nil {
-			return true, err
+		gz, gzErr := gzip.NewReader(raw)
+		if gzErr != nil {
+			return true, gzErr
 		}
-		defer reader.Close()
+		defer gz.Close()
+		reader = gz
 	default:
-		reader = r.Body
+		reader = raw
 	}
 
 	var (
@@ -459,8 +480,8 @@ func ReadUrlAsStream(ctx context.Context, fileUrl, jwt string, cipherKey []byte,
 
 }
 
-func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte)) (bool, error) {
-	encryptedData, retryable, err := GetAuthenticated(ctx, fileUrl, jwt)
+func readEncryptedUrl(ctx context.Context, fileUrl, jwt string, cipherKey []byte, isContentCompressed bool, isFullChunk bool, offset int64, size int, fn func(data []byte), progress *chunkProgress) (bool, error) {
+	encryptedData, retryable, err := getAuthenticated(ctx, fileUrl, jwt, progress)
 	if err != nil {
 		return retryable, fmt.Errorf("fetch %s: %v", fileUrl, err)
 	}
@@ -526,16 +547,24 @@ func ReadUrlAsReaderCloser(fileUrl string, jwt string, rangeHeader string) (*htt
 }
 
 // StatusError adds the message a server writes into the body of a failed
-// request, such as a volume server CRC mismatch, to the status line.
+// request, such as a volume server CRC mismatch, to the status line. It waits
+// at most unwantedBodyTimeout for that message and otherwise returns the
+// status alone.
 func StatusError(fileUrl string, r *http.Response) error {
-	var reader io.Reader = r.Body
-	if r.Header.Get("Content-Encoding") == "gzip" {
-		if gz, err := gzip.NewReader(r.Body); err == nil {
-			defer gz.Close()
-			reader = gz
+	var body []byte
+	read := func() {
+		var reader io.Reader = r.Body
+		if r.Header.Get("Content-Encoding") == "gzip" {
+			if gz, err := gzip.NewReader(r.Body); err == nil {
+				defer gz.Close()
+				reader = gz
+			}
 		}
+		body, _ = io.ReadAll(io.LimitReader(reader, 1024))
 	}
-	body, _ := io.ReadAll(io.LimitReader(reader, 1024))
+	if !readUnwantedBody(r, read) {
+		return fmt.Errorf("%s: %s", fileUrl, r.Status)
+	}
 	msg := strings.TrimSpace(string(body))
 	var m struct {
 		Error string `json:"error"`
@@ -556,15 +585,48 @@ func StatusError(fileUrl string, r *http.Response) error {
 // wants.
 const maxResponseDrain = 64 * 1024
 
+// unwantedBodyTimeout is how long CloseResponse and StatusError wait for a
+// response body. A server can send its headers and then stop sending the body.
+// The client has no deadline of its own for that, so a read on such a body
+// blocks until the request's context ends, and many callers never end it.
+var unwantedBodyTimeout = 5 * time.Second
+
+// readUnwantedBody runs read, which reads from the response body, and reports
+// whether it finished within unwantedBodyTimeout. When it did not, the body is
+// closed, which drops the connection, and what read collected must not be used.
+func readUnwantedBody(resp *http.Response, read func()) bool {
+	if !resp.Uncompressed {
+		timer := time.AfterFunc(unwantedBodyTimeout, func() { resp.Body.Close() })
+		read()
+		return timer.Stop()
+	}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		read()
+	}()
+	timer := time.NewTimer(unwantedBodyTimeout)
+	defer timer.Stop()
+	select {
+	case <-done:
+		return true
+	case <-timer.C:
+		go resp.Body.Close()
+		return false
+	}
+}
+
 // CloseResponse releases resp. A short remainder is drained so the keep-alive
-// connection goes back to the pool; a longer one is closed unread so the server
-// stops streaming an unneeded chunk.
+// connection goes back to the pool; a longer or stalled one is closed unread so
+// the server stops streaming an unneeded chunk.
 func CloseResponse(resp *http.Response) {
 	if resp == nil || resp.Body == nil {
 		return
 	}
 	reader := &CountingReader{reader: resp.Body}
-	io.CopyN(io.Discard, reader, maxResponseDrain+1)
+	if !readUnwantedBody(resp, func() { io.CopyN(io.Discard, reader, maxResponseDrain+1) }) {
+		return
+	}
 	resp.Body.Close()
 	if reader.BytesRead > maxResponseDrain {
 		glog.V(1).Infof("response closed with more than %d bytes unread", maxResponseDrain)
@@ -661,6 +723,7 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 	}
 
 	var shouldRetry bool
+	hedging := &readHedges{}
 
 	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
 		// Check for context cancellation before starting retry loop
@@ -671,44 +734,26 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 		}
 
 		var failed bool
-		for _, urlString := range ReachableFirst(urlStrings) {
-			// Check for context cancellation before each volume server request
-			select {
-			case <-ctx.Done():
-				return n, ctx.Err()
-			default:
-			}
-
-			n = 0
-			if strings.Contains(urlString, "%") {
-				urlString = url.PathEscape(urlString)
-			}
-			done := beginReplicaRead(ctx, hostOf(urlString))
-			shouldRetry, err = ReadUrlAsStream(ctx, AppendQueryParameter(urlString, "readDeleted", "true"), string(jwt), cipherKey, isGzipped, isFullChunk, offset, len(buffer), func(data []byte) {
-				// Check for context cancellation during data processing
-				select {
-				case <-ctx.Done():
-					// Stop processing data when context is cancelled
-					return
-				default:
+		n, failed, shouldRetry, err = hedgedChunkPass(ctx, ReachableFirst(urlStrings), buffer, hedging,
+			func(attemptCtx context.Context, urlString string, dst []byte, progress *chunkProgress) (int, bool, error) {
+				if strings.Contains(urlString, "%") {
+					urlString = url.PathEscape(urlString)
 				}
-
-				if n < len(buffer) {
-					x := copy(buffer[n:], data)
-					n += x
-				}
+				done := beginReplicaRead(attemptCtx, hostOf(urlString))
+				m := 0
+				retryable, readErr := readUrlAsStream(attemptCtx, AppendQueryParameter(urlString, "readDeleted", "true"), string(jwt), cipherKey, isGzipped, isFullChunk, offset, len(dst), func(data []byte) {
+					select {
+					case <-attemptCtx.Done():
+						return
+					default:
+					}
+					if m < len(dst) {
+						m += copy(dst[m:], data)
+					}
+				}, progress)
+				done(m, readErr)
+				return m, retryable, readErr
 			})
-			done(n, err)
-			if !shouldRetry {
-				break
-			}
-			if err != nil {
-				failed = true
-				glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", urlString, err)
-			} else {
-				break
-			}
-		}
 		if err == nil && failed && refreshUrls != nil {
 			refreshUrls()
 		}
@@ -742,6 +787,9 @@ func RetriedFetchChunkData(ctx context.Context, buffer []byte, urlStrings []stri
 // for large chunk reads.
 func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings []string, jwt, fileId string, refreshUrls RefreshUrlsFunc) (n int, err error) {
 	var shouldRetry bool
+	hedging := &readHedges{}
+	var verifiedMu sync.Mutex
+	verified := 0
 
 	for waitTime := time.Second; waitTime < util.RetryWaitTime; waitTime += waitTime / 2 {
 		select {
@@ -751,32 +799,32 @@ func retriedFetchChunkDataDirect(ctx context.Context, buffer []byte, urlStrings 
 		}
 
 		var failed bool
-		for _, urlString := range ReachableFirst(urlStrings) {
-			select {
-			case <-ctx.Done():
-				return 0, ctx.Err()
-			default:
-			}
-
-			// Resume after the bytes an earlier attempt already delivered: this
-			// path serves only unencrypted, uncompressed whole chunks, whose
-			// replicas are byte-identical, so a retry asks for the remainder
-			// instead of the whole chunk again.
-			done := beginReplicaRead(ctx, hostOf(urlString))
-			before := n
-			n, shouldRetry, err = readUrlDirectToBufferFrom(ctx, AppendQueryParameter(urlString, "readDeleted", "true"), jwt, buffer, n)
-			done(n-before, err)
-			if err == nil {
-				if failed && refreshUrls != nil {
-					refreshUrls()
+		n, failed, shouldRetry, err = hedgedChunkPass(ctx, ReachableFirst(urlStrings), buffer, hedging,
+			func(attemptCtx context.Context, urlString string, dst []byte, progress *chunkProgress) (int, bool, error) {
+				scratch := len(dst) > 0 && &dst[0] != &buffer[0]
+				from := 0
+				if !scratch {
+					verifiedMu.Lock()
+					from = verified
+					verifiedMu.Unlock()
 				}
-				return n, nil
+				done := beginReplicaRead(attemptCtx, hostOf(urlString))
+				m, retryable, readErr := readUrlDirectToBufferFromWithProgress(attemptCtx, AppendQueryParameter(urlString, "readDeleted", "true"), jwt, dst, from, progress)
+				done(max(0, m-from), readErr)
+				if !scratch && m > from {
+					verifiedMu.Lock()
+					if m > verified {
+						verified = m
+					}
+					verifiedMu.Unlock()
+				}
+				return m, retryable, readErr
+			})
+		if err == nil {
+			if failed && refreshUrls != nil {
+				refreshUrls()
 			}
-			if !shouldRetry {
-				break
-			}
-			failed = true
-			glog.V(0).InfofCtx(ctx, "read %s failed, err: %v", urlString, err)
+			return n, nil
 		}
 
 		if err != nil && shouldRetry {
@@ -814,6 +862,10 @@ func parseContentRange(header string) (start, end, total int, ok bool) {
 // at from; a server that answers 200 with the whole object instead is read
 // from the start, so the result is correct either way.
 func readUrlDirectToBufferFrom(ctx context.Context, fileUrl, jwt string, buffer []byte, from int) (n int, retryable bool, err error) {
+	return readUrlDirectToBufferFromWithProgress(ctx, fileUrl, jwt, buffer, from, nil)
+}
+
+func readUrlDirectToBufferFromWithProgress(ctx context.Context, fileUrl, jwt string, buffer []byte, from int, progress *chunkProgress) (n int, retryable bool, err error) {
 	if from < 0 || from >= len(buffer) {
 		from = 0
 	}
@@ -836,6 +888,7 @@ func readUrlDirectToBufferFrom(ctx context.Context, fileUrl, jwt string, buffer 
 	}
 	recordReachable(req.URL.Host)
 	defer CloseResponse(r)
+	progress.answer()
 
 	if r.StatusCode >= 400 {
 		if r.StatusCode == http.StatusNotFound {
@@ -875,6 +928,9 @@ func readUrlDirectToBufferFrom(ctx context.Context, fileUrl, jwt string, buffer 
 
 		m, readErr := r.Body.Read(buffer[totalRead:readUntil])
 		totalRead += m
+		if m > 0 {
+			progress.arrived()
+		}
 		if readErr != nil {
 			if readErr == io.EOF {
 				// Return io.ErrUnexpectedEOF if we haven't filled the buffer

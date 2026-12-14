@@ -296,6 +296,9 @@ func (rc *ReaderCache) fetchChunkRange(ctx context.Context, buffer []byte, chunk
 		glog.ErrorfCtx(ctx, "operation LookupFileId %s failed, err: %v", chunkView.FileId, err)
 		return 0, err
 	}
+	if rc.budget != nil {
+		ctx = util_http.WithScratchBudget(ctx, rc.budget)
+	}
 	return root.fetchChunkDataFn(ctx, buffer, urlStrings, chunkView.CipherKey, chunkView.IsGzipped, false, offset, chunkView.FileId,
 		refreshUrls(ctx, root.cacheInvalidator, root.lookupFileIdFn, chunkView.FileId))
 }
@@ -766,6 +769,9 @@ func (s *SingleChunkCacher) fetchChunkData(ctx context.Context, urlStrings []str
 	// Allocate buffer and download without holding the lock.
 	// This allows multiple downloads to proceed in parallel.
 	data := mem.Allocate(s.chunkSize)
+	if s.budget != nil {
+		ctx = util_http.WithScratchBudget(ctx, s.budget)
+	}
 	fetchFn := s.parent.fetchChunkDataFn
 	if s.scope != nil && s.scope.fetchChunkDataFn != nil {
 		fetchFn = s.scope.fetchChunkDataFn

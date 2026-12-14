@@ -223,6 +223,87 @@ func (b *ReaderCacheBudget) canFit(size int) bool {
 	return b.parent.canFit(size)
 }
 
+// TryReserveScratch takes size bytes for a buffer that a hedged chunk read
+// borrows while it races the download holding the chunk's own reservation.
+// Like a download it evicts idle chunks no stream is positioned in, but it
+// never waits and never evicts a pinned or actively read chunk: a hedge that
+// does not fit is simply not sent. A nil budget has room for anything.
+func (b *ReaderCacheBudget) TryReserveScratch(size int) bool {
+	if b == nil {
+		return true
+	}
+	if !b.canFit(size) {
+		return false
+	}
+	n := int64(mem.AllocationSize(size))
+	if !b.tryReserveScratchSelf(n) {
+		return false
+	}
+	if b.parent != nil && !b.parent.TryReserveScratch(size) {
+		b.releaseScratchSelf(n)
+		return false
+	}
+	return true
+}
+
+func (b *ReaderCacheBudget) tryReserveScratchSelf(n int64) bool {
+	if n > b.limit {
+		return false
+	}
+	for {
+		b.Lock()
+		if n <= b.limit-b.used {
+			b.used += n
+			b.Unlock()
+			return true
+		}
+		var victim *SingleChunkCacher
+		var entry *list.Element
+		for e := b.idle.Front(); e != nil; e = e.Next() {
+			c := e.Value.(*SingleChunkCacher)
+			if atomic.LoadInt32(&c.pins) == 0 && atomic.LoadInt32(&c.readers) == 0 {
+				victim, entry = c, e
+				break
+			}
+		}
+		if entry == nil {
+			b.Unlock()
+			return false
+		}
+		b.idle.Remove(entry)
+		delete(b.idleEntries, victim)
+		b.Unlock()
+		if !victim.parent.removeUnpinned(victim) {
+			b.Lock()
+			if _, ok := b.reservations[victim]; ok && b.idleEntries[victim] == nil {
+				b.idleEntries[victim] = b.idle.PushBack(victim)
+			}
+			b.Unlock()
+			return false
+		}
+	}
+}
+
+func (b *ReaderCacheBudget) releaseScratchSelf(n int64) {
+	b.Lock()
+	b.used -= n
+	close(b.changed)
+	b.changed = make(chan struct{})
+	b.Unlock()
+}
+
+// ReleaseScratch returns what TryReserveScratch took.
+func (b *ReaderCacheBudget) ReleaseScratch(size int) {
+	if b == nil {
+		return
+	}
+	n := int64(mem.AllocationSize(size))
+	b.releaseScratchSelf(n)
+	if b.parent != nil {
+		b.parent.ReleaseScratch(size)
+	}
+}
+
 func (b *ReaderCacheBudget) complete(s *SingleChunkCacher) {
 	if b == nil {
 		return

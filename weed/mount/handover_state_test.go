@@ -396,6 +396,7 @@ func TestHandoverExportRefusals(t *testing.T) {
 	}{
 		{"dirty pages", func(t *testing.T, wfs *WFS) func() {
 			fh := open(wfs, "/dirty")
+			fh.SetEntry(&filer_pb.Entry{Name: "dirty", Attributes: &filer_pb.FuseAttributes{FileMode: 0o644, Inode: fh.inode}})
 			if _, err := fh.dirtyPages.AddPage(0, []byte("data"), true, time.Now().UnixNano()); err != nil {
 				t.Fatal(err)
 			}
@@ -773,7 +774,7 @@ func TestHandoverClassifiesEveryHandleField(t *testing.T) {
 			"entryChunkGroup": "rebuilt", "inode": "crosses", "wfs": "rebuilt", "pendingAppend": "crosses",
 			"pendingAppendOffset": "crosses", "writebackContentError": "rebuilt", "dirtyMetadata": "crosses",
 			"dirtyContent": "crosses", "dirtyPages": "empty", "reader": "rebuilt", "contentType": "crosses",
-			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedDir": "crosses",
+			"asyncFlushPending": "empty", "asyncFlushUid": "empty", "asyncFlushGid": "empty", "savedPathMu": "rebuilt", "savedDir": "crosses",
 			"savedName": "crosses", "isDeleted": "crosses", "deleteEpoch": "crosses", "isRenamed": "crosses",
 			"nameTaken": "crosses", "linkRefresh": "crosses", "pageWrites": "rebuilt", "entryVersionTsNs": "crosses",
 			"entryVersionSignature": "crosses", "baseEntry": "crosses", "sinceBase": "crosses",

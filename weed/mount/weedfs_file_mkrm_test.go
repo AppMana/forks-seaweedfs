@@ -290,26 +290,18 @@ func TestRootTouchPreservesBucketAttributes(t *testing.T) {
 	}
 
 	updates := testServer.rootUpdates()
-	if len(updates) == 0 {
-		t.Fatal("expected the root directory mtime touch to update the bucket entry")
+	if len(updates) != 0 {
+		t.Fatalf("expected root directory touch to skip overwriting the bucket root entry, got %d updates", len(updates))
 	}
-	for _, update := range updates {
-		entry := update.GetEntry()
-		if got := string(entry.GetExtended()["Seaweed-X-Amz-Allow-Empty-Folders"]); got != "true" {
-			t.Fatalf("root update dropped the bucket policy attribute, extended = %v", entry.GetExtended())
-		}
-		if got := string(entry.GetExtended()[bucketXattrPrefix+"user.owner"]); got != "ci" {
-			t.Fatalf("root update dropped a bucket xattr, extended = %v", entry.GetExtended())
-		}
-		if entry.GetQuota() != 42 {
-			t.Fatalf("root update dropped the bucket quota, got %d", entry.GetQuota())
-		}
-		if entry.GetAttributes().GetUid() != 99 || entry.GetAttributes().GetGid() != 100 {
-			t.Fatalf("root update should keep the mount's owner, got uid/gid %d/%d", entry.GetAttributes().GetUid(), entry.GetAttributes().GetGid())
-		}
-		if entry.GetAttributes().GetMtime() < time.Now().Add(-time.Minute).Unix() {
-			t.Fatalf("root update should stamp a current mtime, got %d", entry.GetAttributes().GetMtime())
-		}
+	entry := testServer.rootEntry
+	if got := string(entry.GetExtended()["Seaweed-X-Amz-Allow-Empty-Folders"]); got != "true" {
+		t.Fatalf("bucket policy attribute lost, extended = %v", entry.GetExtended())
+	}
+	if got := string(entry.GetExtended()[bucketXattrPrefix+"user.owner"]); got != "ci" {
+		t.Fatalf("bucket xattr lost, extended = %v", entry.GetExtended())
+	}
+	if entry.GetQuota() != 42 {
+		t.Fatalf("bucket quota lost, got %d", entry.GetQuota())
 	}
 }
 

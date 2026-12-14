@@ -13,7 +13,7 @@ import (
 func TestChunkCacheVolumeDoesNotReserveItsLimitUpFront(t *testing.T) {
 	const limit = 64 << 20
 	name := filepath.Join(t.TempDir(), "c0_1")
-	v, err := LoadOrCreateChunkCacheVolume(name, limit, limit)
+	v, err := LoadOrCreateChunkCacheVolume(name, limit, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -62,17 +63,21 @@ func newTransferTestServer(t *testing.T, needles int, uploadLimit, downloadLimit
 		}
 	}
 
+	stats.VolumeServerInFlightUploadSize.Set(0)
+	stats.VolumeServerInFlightDownloadSize.Set(0)
 	vs := &VolumeServer{
-		store:                       store,
-		guard:                       security.NewGuard(nil, "", 0, "", 0, "", ""),
-		concurrentUploadLimit:       uploadLimit,
-		concurrentDownloadLimit:     downloadLimit,
-		inflightUploadDataTimeout:   60 * time.Second,
-		inflightDownloadDataTimeout: 60 * time.Second,
-		hasSlowRead:                 true,
-		readBufferSizeMB:            1,
-		ReadMode:                    "proxy",
-		fileSizeLimitBytes:          256 << 20,
+		store:                         store,
+		guard:                         security.NewGuard(nil, "", 0, "", 0, "", ""),
+		concurrentUploadLimit:         uploadLimit,
+		concurrentDownloadLimit:       downloadLimit,
+		inflightUploadDataTimeout:     60 * time.Second,
+		inflightDownloadDataTimeout:   60 * time.Second,
+		inFlightUploadDataLimitCond:   sync.NewCond(new(sync.Mutex)),
+		inFlightDownloadDataLimitCond: sync.NewCond(new(sync.Mutex)),
+		hasSlowRead:                   true,
+		readBufferSizeMB:              1,
+		ReadMode:                      "proxy",
+		fileSizeLimitBytes:            256 << 20,
 	}
 	listener, err := util.NewListener("127.0.0.1:0", 30*time.Second)
 	if err != nil {

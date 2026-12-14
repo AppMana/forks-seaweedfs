@@ -156,10 +156,8 @@ func TestSlowStreamKeepsItsChunkWhenOtherSlotsAreInFlight(t *testing.T) {
 		fid := fmt.Sprintf("fast%d", i)
 		go func() {
 			defer wg.Done()
-			s := newSingleChunkStream(fid)
-			defer s.ReleaseStream()
 			b := make([]byte, sliceSize)
-			_, _ = s.ReadAt(b, 0)
+			_, _ = rc.ReadChunkAt(context.Background(), b, fid, nil, false, 0, chunkSize, true)
 		}()
 	}
 

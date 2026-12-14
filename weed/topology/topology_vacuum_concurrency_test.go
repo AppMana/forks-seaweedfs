@@ -49,7 +49,7 @@ func TestManualVacuumDoesNotSilentlySkipBusyTopology(t *testing.T) {
 	atomic.StoreInt64(&topo.vacuumLockCounter, 1)
 	done := make(chan struct{})
 	go func() {
-		topo.Vacuum(nil, .1, 1, 0, 0, "requested-collection", 0, false, 0)
+		_ = topo.VacuumWithContext(context.Background(), nil, .1, 1, 0, 0, "requested-collection", 0, false, 0)
 		close(done)
 	}()
 	select {

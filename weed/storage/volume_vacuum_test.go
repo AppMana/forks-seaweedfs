@@ -581,7 +581,7 @@ func TestCompactByIndex_CountsDroppedCrcDamagedNeedle(t *testing.T) {
 
 	dropped := stats.VolumeServerVacuumingDroppedNeedlesCounter.WithLabelValues(collection)
 	before := testutil.ToFloat64(dropped)
-	if err := v.CompactByIndex(nil); err != nil {
+	if err := v.CompactByIndex(&CompactOptions{SkipUnreadable: true}); err != nil {
 		t.Fatalf("CompactByIndex: %v", err)
 	}
 	if got := testutil.ToFloat64(dropped) - before; got != 1 {

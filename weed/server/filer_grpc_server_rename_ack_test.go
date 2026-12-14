@@ -5,6 +5,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 
@@ -82,13 +83,14 @@ func TestStreamRenameRepliesMatchCommittedLog(t *testing.T) {
 	for _, transport := range []string{"direct", "multiplexed", "disconnected"} {
 		for _, shape := range []string{"file", "overwrite", "directory"} {
 			t.Run(transport+"/"+shape, func(t *testing.T) {
-				store := newRenameTestStore()
+				store := newTxnRenameStore()
 				store.entries["/src"] = newFileEntry("/src", 101)
 				store.entries["/src"].Content = []byte("intact source")
-				wantCount := 1
+				wantLogged := 1
+				wantReplies := 2
 				if shape == "overwrite" {
 					store.entries["/dst"] = newFileEntry("/dst", 202)
-					wantCount = 2
+					wantLogged = 2
 				}
 				if shape == "directory" {
 					store.entries["/src"] = newDirectoryEntry("/src", 101)
@@ -96,7 +98,8 @@ func TestStreamRenameRepliesMatchCommittedLog(t *testing.T) {
 						store.entries["/src/"+name] = newFileEntry("/src/"+name, 303)
 						store.entries["/src/"+name].Content = []byte(name)
 					}
-					wantCount = 3
+					wantLogged = 3
+					wantReplies = 6
 				}
 				server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
 				server.filer.Signature = 77
@@ -107,11 +110,11 @@ func TestStreamRenameRepliesMatchCommittedLog(t *testing.T) {
 					if err := server.handleStreamMutateRename(&syncStream{stream: wire}, 42, req); err != nil {
 						t.Fatal(err)
 					}
-					if len(wire.responses) != wantCount+1 {
-						t.Fatalf("responses=%d want=%d", len(wire.responses), wantCount+1)
+					if len(wire.responses) != wantReplies+1 {
+						t.Fatalf("responses=%d want=%d", len(wire.responses), wantReplies+1)
 					}
 					for i, r := range wire.responses {
-						if r.RequestId != 42 || r.Error != "" || r.IsLast != (i == wantCount) {
+						if r.RequestId != 42 || r.Error != "" || r.IsLast != (i == wantReplies) {
 							t.Fatalf("invalid completion frame: %v", r)
 						}
 						if !r.IsLast {
@@ -128,7 +131,7 @@ func TestStreamRenameRepliesMatchCommittedLog(t *testing.T) {
 					}}
 					err := server.StreamRenameEntry(req, stream)
 					if transport == "disconnected" {
-						if !errors.Is(err, io.ErrClosedPipe) {
+						if err == nil || (!errors.Is(err, io.ErrClosedPipe) && !strings.Contains(err.Error(), io.ErrClosedPipe.Error())) {
 							t.Fatalf("send error=%v", err)
 						}
 					} else if err != nil {
@@ -136,23 +139,48 @@ func TestStreamRenameRepliesMatchCommittedLog(t *testing.T) {
 					}
 				}
 				logged := renameLoggedEvents(t, server)
-				if len(logged) != wantCount {
-					t.Fatalf("logged=%d want=%d", len(logged), wantCount)
+				if transport == "disconnected" && shape == "directory" {
+					if len(logged) != 0 {
+						t.Fatalf("aborted directory stream rename logged %d events", len(logged))
+					}
+					if _, err := store.FindEntry(context.Background(), "/src"); err != nil {
+						t.Fatalf("rolled-back source missing: %v", err)
+					}
+					return
+				}
+				if len(logged) != wantLogged {
+					t.Fatalf("logged=%d want=%d", len(logged), wantLogged)
+				}
+				for _, ev := range logged {
+					if len(ev.EventNotification.Signatures) != 2 || ev.EventNotification.Signatures[0] != 88 || ev.EventNotification.Signatures[1] != 77 {
+						t.Fatalf("lost signatures in log: %v", ev)
+					}
 				}
 				if transport != "disconnected" {
-					if len(replies) != len(logged) {
-						t.Fatalf("replies=%d log=%d", len(replies), len(logged))
+					if len(replies) != wantReplies {
+						t.Fatalf("replies=%d want=%d", len(replies), wantReplies)
 					}
-					for i, r := range replies {
-						got := &filer_pb.SubscribeMetadataResponse{Directory: r.Directory, EventNotification: r.EventNotification, TsNs: r.TsNs}
-						if !proto.Equal(got, logged[i]) {
-							t.Fatalf("reply %d differs from actual logged event: %v vs %v", i, got, logged[i])
+					if shape == "directory" {
+						// Pre-order directory move, child [move, del] pairs, post-order directory del:
+						// [move(src, log0), move(a, log1), del(a, log1), move(b, log2), del(b, log2), del(src, log0)]
+						wantTs := []int64{logged[0].TsNs, logged[1].TsNs, logged[1].TsNs, logged[2].TsNs, logged[2].TsNs, logged[0].TsNs}
+						wantMove := []bool{true, true, false, true, false, false}
+						for i, r := range replies {
+							if r.TsNs == 0 || r.TsNs != wantTs[i] {
+								t.Fatalf("reply %d ts=%d want=%d", i, r.TsNs, wantTs[i])
+							}
+							if (r.EventNotification.GetNewEntry() != nil) != wantMove[i] {
+								t.Fatalf("reply %d move=%v want=%v", i, r.EventNotification.GetNewEntry() != nil, wantMove[i])
+							}
 						}
-						if r.TsNs == 0 || (i > 0 && r.TsNs <= replies[i-1].TsNs) {
-							t.Fatalf("non-monotonic reply timestamp: %v", r)
+					} else {
+						loggedEv := logged[len(logged)-1]
+						moveResp, delResp := replies[0], replies[1]
+						if moveResp.TsNs == 0 || moveResp.TsNs != delResp.TsNs || moveResp.TsNs != loggedEv.TsNs {
+							t.Fatalf("timestamp mismatch: move=%d del=%d log=%d", moveResp.TsNs, delResp.TsNs, loggedEv.TsNs)
 						}
-						if len(r.EventNotification.Signatures) != 2 || r.EventNotification.Signatures[0] != 88 || r.EventNotification.Signatures[1] != 77 {
-							t.Fatalf("lost signatures: %v", r)
+						if moveResp.EventNotification.GetNewEntry() == nil || delResp.EventNotification.GetNewEntry() != nil {
+							t.Fatalf("unexpected move/delete pair: %v / %v", moveResp, delResp)
 						}
 					}
 				}
@@ -242,9 +270,9 @@ func TestStreamRenameAckSurvivesClockBehindMetadataFence(t *testing.T) {
 }
 
 func TestStreamRenameDoesNotAcknowledgeFailedCommit(t *testing.T) {
-	store := newRenameTestStore()
+	store := newTxnRenameStore()
 	store.entries["/config.lock"] = newFileEntry("/config.lock", 100)
-	store.commitErr = errors.New("injected commit failure")
+	store.refuse = func(int) error { return errors.New("injected commit failure") }
 	server := &FilerServer{filer: newRenameTestFiler(t, store), entryLockTable: util.NewLockTable[util.FullPath]()}
 	responses := 0
 	stream := &renameAckStream{onSend: func(*filer_pb.StreamRenameEntryResponse) error { responses++; return nil }}
@@ -272,12 +300,15 @@ func TestStreamRenameAcknowledgesUnloggedPath(t *testing.T) {
 	if err := server.StreamRenameEntry(&filer_pb.StreamRenameEntryRequest{OldDirectory: dir, OldName: "src", NewDirectory: dir, NewName: "dst"}, stream); err != nil {
 		t.Fatal(err)
 	}
-	if len(replies) != 1 {
-		t.Fatalf("successful unlogged rename delivered %d acknowledgments, want 1", len(replies))
+	if len(replies) != 2 {
+		t.Fatalf("successful unlogged rename delivered %d acknowledgments, want 2", len(replies))
 	}
-	r := replies[0]
-	if r.TsNs != 0 || r.Directory != dir || r.EventNotification.GetOldEntry().GetName() != "src" || r.EventNotification.GetNewEntry().GetName() != "dst" {
-		t.Fatalf("invalid unversioned acknowledgment: %v", r)
+	r, del := replies[0], replies[1]
+	if r.TsNs == 0 || r.Directory != dir || r.EventNotification.GetOldEntry().GetName() != "src" || r.EventNotification.GetNewEntry().GetName() != "dst" {
+		t.Fatalf("invalid move acknowledgment: %v", r)
+	}
+	if del.TsNs != r.TsNs || del.Directory != dir || del.EventNotification.GetOldEntry().GetName() != "src" || del.EventNotification.GetNewEntry() != nil {
+		t.Fatalf("invalid old-name removal acknowledgment: %v", del)
 	}
 	if len(renameLoggedEvents(t, server)) != 0 {
 		t.Fatal("internal log rename recursively generated metadata events")

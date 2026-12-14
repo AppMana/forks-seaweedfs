@@ -167,7 +167,6 @@ func (wfs *WFS) Fsync(cancel <-chan struct{}, in *fuse.FsyncIn) (code fuse.Statu
 // timeouts. ctx should carry no deadline of its own: it would run through the
 // uploads as well.
 func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, allowAsync bool, metadataTimeout time.Duration) fuse.Status {
-	fhPreLock := wfs.fhLockTable.AcquireLock("doFlushPre", fh.fh, util.ExclusiveLock)
 	fileFullPath := fh.FullPath()
 	fh.RememberPath(fileFullPath)
 	dir, name := fileFullPath.DirAndName()
@@ -177,27 +176,29 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	// defer the expensive data upload + metadata flush to a background goroutine.
 	// This allows the calling process (e.g., rsync) to proceed to the next file immediately.
 	// POSIX does not require close() to wait for delayed I/O to complete.
-	if allowAsync && wfs.option.WritebackCache && fh.dirtyMetadata {
-		if wfs.IsOverQuotaWithUncommitted() {
-			wfs.fhLockTable.ReleaseLock(fh.fh, fhPreLock)
-			return fuse.Status(syscall.ENOSPC)
+	if wfs.option.WritebackCache {
+		wbLock := wfs.fhLockTable.AcquireLock("doFlushWriteback", fh.fh, util.ExclusiveLock)
+		if allowAsync && fh.dirtyMetadata {
+			if wfs.IsOverQuotaWithUncommitted() {
+				wfs.fhLockTable.ReleaseLock(fh.fh, wbLock)
+				return fuse.Status(syscall.ENOSPC)
+			}
+			fh.asyncFlushPending = true
+			fh.asyncFlushUid = uid
+			fh.asyncFlushGid = gid
+			wfs.fhLockTable.ReleaseLock(fh.fh, wbLock)
+			glog.V(3).Infof("doFlush async deferred %s fh %d", fileFullPath, fh.fh)
+			return fuse.OK
 		}
-		fh.asyncFlushPending = true
-		fh.asyncFlushUid = uid
-		fh.asyncFlushGid = gid
-		wfs.fhLockTable.ReleaseLock(fh.fh, fhPreLock)
-		glog.V(3).Infof("doFlush async deferred %s fh %d", fileFullPath, fh.fh)
-		return fuse.OK
-	}
-
-	// Synchronous flush path (normal mode, fsync, or no dirty data). Once the
-	// shutdown flush starts, a close's deferral stays, so the last release
-	// waits for the drain instead of tearing down pages still uploading.
-	if !wfs.shuttingDown.Load() {
-		fh.asyncFlushPending = false
+		// Synchronous flush path (normal mode, fsync, or no dirty data). Once the
+		// shutdown flush starts, a close's deferral stays, so the last release
+		// waits for the drain instead of tearing down pages still uploading.
+		if !wfs.shuttingDown.Load() {
+			fh.asyncFlushPending = false
+		}
+		wfs.fhLockTable.ReleaseLock(fh.fh, wbLock)
 	}
 	publication := &contentPublication{failure: fh.writebackContentError, writes: fh.pageWrites.Load()}
-	wfs.fhLockTable.ReleaseLock(fh.fh, fhPreLock)
 
 	// Check quota including uncommitted writes for real-time enforcement
 	isOverQuota := wfs.IsOverQuotaWithUncommitted()
@@ -208,26 +209,6 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 		}
 	}
 
-	fhCheckLock := wfs.fhLockTable.AcquireLock("doFlushCheck", fh.fh, util.SharedLock)
-	dirtyMetadata := fh.dirtyMetadata
-	isDeleted := fh.isDeleted
-	wfs.fhLockTable.ReleaseLock(fh.fh, fhCheckLock)
-
-	if !dirtyMetadata {
-		return fuse.OK
-	}
-
-	// Skip metadata flush if the file was unlinked while open.
-	// The filer entry is already gone; flushing would recreate it.
-	if isDeleted {
-		glog.V(3).Infof("doFlush %s fh %d: file was unlinked, skipping metadata flush", fileFullPath, fh.fh)
-		return fuse.OK
-	}
-
-	if isOverQuota {
-		return fuse.Status(syscall.ENOSPC)
-	}
-
 	// The attempts share one budget, charged only for their filer calls.
 	var commit *commitBudget
 	if metadataTimeout > 0 {
@@ -235,13 +216,28 @@ func (wfs *WFS) doFlush(ctx context.Context, fh *FileHandle, uid, gid uint32, al
 	}
 
 	if err := retryMetadataFlushIf(ctx, func() error {
+		if isOverQuota {
+			_, _, _, release, lockErr := wfs.lockFlushTarget(fh, "doFlushQuota", dir, name)
+			if lockErr != nil {
+				return lockErr
+			}
+			skipQuota := !fh.dirtyMetadata || fh.isDeleted
+			release()
+			if skipQuota {
+				return nil
+			}
+			return syscall.ENOSPC
+		}
 		return wfs.flushMetadataToFiler(ctx, fh, dir, name, uid, gid, commit, publication)
 	}, func(err error) bool {
-		return !commit.spent() && !isPageUploadError(err) && isRetryableFilerError(err)
+		return !errors.Is(err, syscall.ENOSPC) && !commit.spent() && !isPageUploadError(err) && isRetryableFilerError(err)
 	}, func(nextAttempt, totalAttempts int, backoff time.Duration, err error) {
 		glog.Warningf("%v fh %d flush: retrying metadata flush (attempt %d/%d) after %v: %v",
 			fileFullPath, fh.fh, nextAttempt, totalAttempts, backoff, err)
 	}); err != nil {
+		if errors.Is(err, syscall.ENOSPC) {
+			return fuse.Status(syscall.ENOSPC)
+		}
 		fhErrLock := wfs.fhLockTable.AcquireLock("doFlushErr", fh.fh, util.SharedLock)
 		dirtyContent := fh.dirtyContent
 		wfs.fhLockTable.ReleaseLock(fh.fh, fhErrLock)

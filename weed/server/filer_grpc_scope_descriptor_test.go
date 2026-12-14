@@ -10,8 +10,9 @@ import (
 func TestScopeDescriptorEveryFilerMethodIsAllowedOrExplicitlyRefused(t *testing.T) {
 	expectedUnary := map[string]reflect.Type{
 		"AssignVolume":           reflect.TypeOf((*filer_pb.AssignVolumeRequest)(nil)),
-		"LookupDirectoryEntry":   reflect.TypeOf((*filer_pb.LookupDirectoryEntryRequest)(nil)),
-		"LookupDirectoryEntries": reflect.TypeOf((*filer_pb.LookupDirectoryEntriesRequest)(nil)),
+		"LookupDirectoryEntry":    reflect.TypeOf((*filer_pb.LookupDirectoryEntryRequest)(nil)),
+		"LookupDirectoryEntries":  reflect.TypeOf((*filer_pb.LookupDirectoryEntriesRequest)(nil)),
+		"DirectoryChangePosition": reflect.TypeOf((*filer_pb.DirectoryChangePositionRequest)(nil)),
 		"CreateEntry":            reflect.TypeOf((*filer_pb.CreateEntryRequest)(nil)),
 		"UpdateEntry":            reflect.TypeOf((*filer_pb.UpdateEntryRequest)(nil)),
 		"TouchAccessTime":        reflect.TypeOf((*filer_pb.TouchAccessTimeRequest)(nil)),

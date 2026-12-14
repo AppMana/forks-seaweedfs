@@ -13,7 +13,7 @@ MUTATIONS = {
         '''\t\t\t// Replay needs the same integrity checks as the initial copy. A
 \t\t\t// readable blob can belong to a different key or have a corrupt body.
 \t\t\t// Do not publish a new generation that makes the original unrecoverable.
-\t\t\tif v.Version() != needle.Version1 && increIdxEntry.size < 4 {
+\t\t\tif v.Version() != needle.Version1 && increIdxEntry.size > 0 && increIdxEntry.size < 4 {
 \t\t\t\treturn fmt.Errorf("replay needle %d: invalid body size %d", key, increIdxEntry.size)
 \t\t\t}
 \t\t\tn := new(needle.Needle)
@@ -40,9 +40,11 @@ MUTATIONS = {
 \t}
 ''', ""),
     "scanner-body-error": (
-        "weed/storage/volume_read.go",
-        '''\t\t\t\treturn fmt.Errorf("cannot read needle body at offset %d: %w", offset, err)
-''', '''\t\t\t\terr = nil // MUTANT: inject ignored body error
+        "weed/storage/volume_vacuum.go",
+        '''\t\tliveErr := fmt.Errorf("read needle %d at offset %d: %w", n.Id, offset, err)
+\t\tscanner.liveErr = liveErr
+\t\treturn liveErr
+''', '''\t\terr = nil // MUTANT: inject ignored body error
 '''),
 }
 

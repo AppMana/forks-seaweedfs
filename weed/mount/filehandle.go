@@ -48,6 +48,7 @@ type FileHandle struct {
 	asyncFlushPending     bool   // set in writebackCache mode to defer flush to Release
 	asyncFlushUid         uint32 // saved uid for deferred metadata flush
 	asyncFlushGid         uint32 // saved gid for deferred metadata flush
+	savedPathMu           sync.RWMutex
 	savedDir              string // last known parent path if inode-to-path state is forgotten
 	savedName             string // last known file name if inode-to-path state is forgotten
 
@@ -138,8 +139,11 @@ func (fh *FileHandle) FullPath() util.FullPath {
 	if fp, status := fh.wfs.inodeToPath.GetPath(fh.inode); status == fuse.OK {
 		return fp
 	}
-	if fh.savedName != "" {
-		return util.FullPath(fh.savedDir).Child(fh.savedName)
+	fh.savedPathMu.RLock()
+	savedDir, savedName := fh.savedDir, fh.savedName
+	fh.savedPathMu.RUnlock()
+	if savedName != "" {
+		return util.FullPath(savedDir).Child(savedName)
 	}
 	return ""
 }
@@ -148,7 +152,10 @@ func (fh *FileHandle) RememberPath(fullPath util.FullPath) {
 	if fullPath == "" {
 		return
 	}
-	fh.savedDir, fh.savedName = fullPath.DirAndName()
+	dir, name := fullPath.DirAndName()
+	fh.savedPathMu.Lock()
+	fh.savedDir, fh.savedName = dir, name
+	fh.savedPathMu.Unlock()
 	if fh.wfs != nil {
 		fh.wfs.exportedHandles.RememberPath(fh.inode, fullPath)
 	}

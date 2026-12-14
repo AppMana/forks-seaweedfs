@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -49,30 +50,41 @@ func TestChunkedDirtyPagesFailWritesAfterUploadError(t *testing.T) {
 }
 
 func TestLaterChunkAllocationFailurePoisonsHandle(t *testing.T) {
-	// Non-sequential writes above the in-memory swap-refused cap need swap,
-	// whose configured directory is deliberately a regular file, not a directory.
+	// Non-sequential writes whose swap directory is a regular file fall back to
+	// in-memory chunks up to the shared memChunkCounter ceiling (4 * writableChunkLimit).
 	badDir := filepath.Join(t.TempDir(), "not-a-directory")
 	if err := os.WriteFile(badDir, []byte("fixture"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	var sibling []*page_writer.MemChunk
+	for i := 0; i < 3; i++ {
+		sibling = append(sibling, page_writer.NewMemChunk(page_writer.LogicChunkIndex(i), 1024))
+	}
+	defer func() {
+		for _, c := range sibling {
+			c.FreeResource()
+		}
+	}()
+	releaseUpload := make(chan struct{})
+	var closeOnce sync.Once
+	unblockUpload := func() { closeOnce.Do(func() { close(releaseUpload) }) }
+	defer unblockUpload()
 	fh := &FileHandle{wfs: &WFS{option: &Option{ConcurrentWriters: 1, uniqueCacheDirForWrite: badDir}}}
 	pages := &ChunkedDirtyPages{fh: fh}
 	pages.uploadPipeline = page_writer.NewUploadPipeline(util.NewLimitedConcurrentExecutor(1), 1024,
 		func(reader io.Reader, offset, size, ts int64, cleanup func()) {
 			defer cleanup()
+			<-releaseUpload
 			_, _ = io.Copy(io.Discard, reader)
 		},
 		1, badDir, nil)
 	defer pages.Destroy()
 	pw := &PageWriter{fh: fh, chunkSize: 1024, randomWriter: pages}
-	// Exhaust the swap-refused in-memory fallback ceiling with partial non-contiguous chunks,
-	// then issue a multi-chunk write whose trailing chunk allocation fails.
-	for i := int64(0); i < 8; i++ {
-		if _, err := pw.AddPage(i*1024+100, []byte("x"), false, 1); err != nil {
-			t.Fatalf("seed chunk %d: %v", i, err)
-		}
-	}
-	if _, err := pw.AddPage(8*1024+1020, []byte("abcdefgh"), false, 2); err == nil {
+	// Chunk 0 allocates the 4th MemChunk, fills, and seals onto the blocked
+	// uploader; allocating chunk 1 for the trailing 4 bytes hits the ceiling and fails.
+	_, addErr := pw.AddPage(0, make([]byte, 1028), false, 2)
+	unblockUpload()
+	if addErr == nil {
 		t.Fatal("cross-chunk write unexpectedly succeeded")
 	}
 	if pages.LastError() == nil {

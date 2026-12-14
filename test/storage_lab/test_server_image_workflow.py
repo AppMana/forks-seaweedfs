@@ -15,6 +15,7 @@ class ServerImageWorkflowTests(unittest.TestCase):
         self.assertIsNotNone(branches)
         patterns = ast.literal_eval(branches.group(1))
         for branch, builds in [('merge/upstream-4.51', True),
+                               ('merge/upstream-4.57', True),
                                ('merge/upstream-4.48', False),
                                ('feature/test', False)]:
             with self.subTest(branch=branch):

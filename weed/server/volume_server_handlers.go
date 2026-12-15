@@ -11,7 +11,6 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/seaweedfs/seaweedfs/weed/operation"
 	"github.com/seaweedfs/seaweedfs/weed/storage/needle"
 	"github.com/seaweedfs/seaweedfs/weed/util"
 	"github.com/seaweedfs/seaweedfs/weed/util/version"
@@ -270,17 +269,17 @@ func (vs *VolumeServer) waitForUploadSlot(w http.ResponseWriter, r *http.Request
 	limit := vs.concurrentUploadLimit
 	var inFlight int64
 	var err error
+	// Replication is included: excluding it permits a repair storm to bypass the
+	// memory guard precisely when the cluster is recovering from a failed server.
 	vs.inFlightUploadDataLimitCond.L.Lock()
-	if !operation.IsReplicaForward(r.URL.Query()) {
-		admits := func() bool {
-			inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize)
-			return util.UploadAdmits(inFlight, charged, limit)
-		}
-		if !admits() {
-			glog.V(4).Infof("wait because inflight upload data %d + %d > %d", inFlight, charged, limit)
-			stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond).Inc()
-			err = util.WaitUntil(r.Context(), vs.inFlightUploadDataLimitCond, vs.clientUploadWait(), admits)
-		}
+	admits := func() bool {
+		inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize)
+		return util.UploadAdmits(inFlight, charged, limit)
+	}
+	if !admits() {
+		glog.V(4).Infof("wait because inflight upload data %d + %d > %d", inFlight, charged, limit)
+		stats.VolumeServerHandlerCounter.WithLabelValues(stats.UploadLimitCond).Inc()
+		err = util.WaitUntil(r.Context(), vs.inFlightUploadDataLimitCond, vs.clientUploadWait(), admits)
 	}
 	if err == nil {
 		inFlight = atomic.LoadInt64(&vs.inFlightUploadDataSize)

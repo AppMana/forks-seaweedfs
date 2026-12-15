@@ -198,18 +198,16 @@ func TestUploadLimitCountsGatewayHolderWrites(t *testing.T) {
 	require.Equal(t, http.StatusServiceUnavailable, w.Code)
 }
 
-func TestUploadLimitLetsPrimaryForwardsThrough(t *testing.T) {
-	vs := newUploadLimitVolumeServer(10, 10, 5*time.Second)
+func TestUploadLimitIncludesPrimaryForwards(t *testing.T) {
+	vs := newUploadLimitVolumeServer(10, 10, 50*time.Millisecond)
 	r, _ := uploadRequest(context.Background(), "/1,0123456789abcdef?type=replicate", 4)
 	w := httptest.NewRecorder()
 
-	start := time.Now()
-	ok, charged := admitUpload(vs, w, r)
+	ok, _ := admitUpload(vs, w, r)
 
-	require.True(t, ok)
-	require.Less(t, time.Since(start), time.Second)
-	require.Equal(t, int64(4), charged)
-	require.Equal(t, int64(14), atomic.LoadInt64(&vs.inFlightUploadDataSize))
+	require.False(t, ok)
+	require.Equal(t, http.StatusServiceUnavailable, w.Code)
+	require.Equal(t, int64(10), atomic.LoadInt64(&vs.inFlightUploadDataSize))
 }
 
 func TestUploadLimitChargesUnknownLength(t *testing.T) {

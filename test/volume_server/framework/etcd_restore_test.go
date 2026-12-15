@@ -93,7 +93,7 @@ func TestExternalEtcdSnapshotRestore(t *testing.T) {
 			t.Fatal(err)
 		}
 		var once sync.Once
-		s.stop = func() { once.Do(func() { stopProcess(t, s.name, cmd) }) }
+		s.stop = func() { once.Do(func() { stopEtcd(t, s.name, cmd) }) }
 		t.Cleanup(s.stop)
 		if err := c.waitForHTTP(s.client + "/health"); err != nil {
 			t.Fatal(err)
@@ -241,4 +241,27 @@ func TestExternalEtcdSnapshotRestore(t *testing.T) {
 		t.Fatal("restored store cannot persist new data")
 	}
 	t.Logf("ETCD_RESTORE_COMPLETE original_cluster=%x bytes=%d sha256=%x", originalID, len(payload), sha256.Sum256(payload))
+}
+
+// stopEtcd interrupts an external etcd process and waits for shutdown. Upstream
+// etcd re-raises SIGINT after closing its server (osutil/interrupt_unix.go), so
+// Wait reports "signal: interrupt" on a clean exit.
+func stopEtcd(tb testing.TB, name string, cmd *exec.Cmd) {
+	tb.Helper()
+	if cmd == nil || cmd.Process == nil {
+		return
+	}
+	_ = cmd.Process.Signal(os.Interrupt)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	select {
+	case err := <-done:
+		if err != nil && err.Error() != "signal: interrupt" {
+			tb.Errorf("%s did not exit cleanly on SIGINT: %v", name, err)
+		}
+	case <-time.After(stopTimeout):
+		_ = cmd.Process.Kill()
+		<-done
+		tb.Errorf("%s did not exit within %v of SIGINT", name, stopTimeout)
+	}
 }

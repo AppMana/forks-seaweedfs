@@ -112,8 +112,11 @@ func TestUploadLimitTimeoutIncludesReplication(t *testing.T) {
 		t.Fatalf("replicate request failed: %v", err)
 	}
 	_ = framework.ReadAllAndClose(t, replicateResp)
-	if replicateResp.StatusCode != http.StatusTooManyRequests {
-		t.Fatalf("replication must share admission budget: expected 429, got %d", replicateResp.StatusCode)
+	if replicateResp.StatusCode != http.StatusServiceUnavailable {
+		t.Fatalf("replication must share admission budget: expected 503, got %d", replicateResp.StatusCode)
+	}
+	if got := replicateResp.Header.Get("Retry-After"); got == "" {
+		t.Fatalf("replication 503 expected a Retry-After header")
 	}
 
 	normalFID := framework.NewFileID(volumeID, 880003, 0x9C0D1E2F)

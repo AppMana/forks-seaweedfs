@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -131,7 +132,7 @@ func TestContentAsyncConflictKeepsRecoveryRecord(t *testing.T) {
 		t.Fatal("recovery lost pending chunks")
 	}
 	info, err := os.Stat(files[0])
-	if err != nil || info.Mode().Perm() != 0600 {
+	if err != nil || (runtime.GOOS != "windows" && info.Mode().Perm() != 0600) {
 		t.Fatalf("private recovery record: %v %v", info, err)
 	}
 	if s.calls != metadataFlushRetries+1 {

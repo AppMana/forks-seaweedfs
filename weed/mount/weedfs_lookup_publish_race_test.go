@@ -176,6 +176,7 @@ func createDeferredFile(t *testing.T, wfs *WFS, dirInode uint64, name string) *f
 	if fh == nil || !fh.dirtyMetadata {
 		t.Fatalf("Create %s should leave a dirty handle holding a deferred create", name)
 	}
+	t.Cleanup(func() { fh.dirtyPages.Destroy() })
 	return out
 }
 

@@ -3,6 +3,7 @@ package command
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -17,10 +18,15 @@ func TestPrepareMiniVector(t *testing.T) {
 		*miniVector, *miniVectorBinary = oldVector, oldVectorBinary
 		miniVectorPath, miniVectorWorkerPath, miniS3Options.lanceWorkerKey = oldPaths[0], oldPaths[1], oldKey
 	}()
+	ext := ""
+	if runtime.GOOS == "windows" {
+		ext = ".exe"
+		t.Setenv("NoDefaultCurrentDirectoryInExePath", "1")
+	}
 	both, vectorOnly, besideVector, empty := t.TempDir(), t.TempDir(), t.TempDir(), t.TempDir()
 	for dir, names := range map[string][]string{both: {"weed-vector", "weed-worker"}, vectorOnly: {"weed-vector"}, besideVector: {"weed-vector", "weed-worker"}} {
 		for _, name := range names {
-			if err := os.WriteFile(filepath.Join(dir, name), []byte("#!/bin/sh\n"), 0755); err != nil {
+			if err := os.WriteFile(filepath.Join(dir, name+ext), []byte("#!/bin/sh\n"), 0755); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -39,11 +45,11 @@ func TestPrepareMiniVector(t *testing.T) {
 		wantVectorPath, wantWorker string
 		wantKey                    bool
 	}{
-		{"both installed", both, true, "weed-vector", "", true, filepath.Join(both, "weed-vector"), filepath.Join(both, "weed-worker"), true},
-		{"weed-worker not installed after a run that started it", vectorOnly, true, "weed-vector", "", true, filepath.Join(vectorOnly, "weed-vector"), "", false},
-		{"cluster key configured", both, true, "weed-vector", "cluster-key", true, filepath.Join(both, "weed-vector"), filepath.Join(both, "weed-worker"), false},
-		{"weed-worker beside an explicit -vector.binary", empty, true, filepath.Join(besideVector, "weed-vector"), "", true, filepath.Join(besideVector, "weed-vector"), filepath.Join(besideVector, "weed-worker"), true},
-		{"weed-worker beside a relative -vector.binary", empty, true, "./weed-vector", "", true, "./weed-vector", filepath.Join(besideVector, "weed-worker"), true},
+		{"both installed", both, true, "weed-vector", "", true, filepath.Join(both, "weed-vector"+ext), filepath.Join(both, "weed-worker"+ext), true},
+		{"weed-worker not installed after a run that started it", vectorOnly, true, "weed-vector", "", true, filepath.Join(vectorOnly, "weed-vector"+ext), "", false},
+		{"cluster key configured", both, true, "weed-vector", "cluster-key", true, filepath.Join(both, "weed-vector"+ext), filepath.Join(both, "weed-worker"+ext), false},
+		{"weed-worker beside an explicit -vector.binary", empty, true, filepath.Join(besideVector, "weed-vector"), "", true, filepath.Join(besideVector, "weed-vector"+ext), filepath.Join(besideVector, "weed-worker"+ext), true},
+		{"weed-worker beside a relative -vector.binary", empty, true, "./weed-vector", "", true, "./weed-vector" + ext, filepath.Join(besideVector, "weed-worker"+ext), true},
 		{"weed-vector not installed", empty, true, "weed-vector", "", false, "", "", false},
 		{"-vector=false", both, false, "weed-vector", "", false, "", "", false},
 	} {

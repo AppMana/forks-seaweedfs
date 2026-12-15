@@ -50,6 +50,14 @@ func runCompact(cmd *Command, args []string) bool {
 	if err != nil {
 		glog.Fatalf("Load Volume [ERROR] %s\n", err)
 	}
+	closed := false
+	closeVolume := func() {
+		if !closed {
+			closed = true
+			v.Close()
+		}
+	}
+	defer closeVolume()
 
 	opts := &storage.CompactOptions{
 		PreallocateBytes:  preallocateBytes,
@@ -65,7 +73,7 @@ func runCompact(cmd *Command, args []string) bool {
 		glog.Fatalf("unsupported compaction method %q", *compactMethod)
 	}
 	if err != nil {
-		v.Close()
+		closeVolume()
 		for _, ext := range []string{".cpd", ".cpx"} {
 			if rmErr := os.Remove(v.FileName(ext)); rmErr != nil && !os.IsNotExist(rmErr) {
 				glog.Errorf("remove %s: %v", v.FileName(ext), rmErr)

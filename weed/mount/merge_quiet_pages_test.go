@@ -13,7 +13,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -163,17 +162,24 @@ func (p *proxyVolume) committed(t *testing.T) (*filer_pb.Entry, []byte) {
 func startProxyFiler(t *testing.T, w *WFS, proxy http.Handler, filerServer filer_pb.SeaweedFilerServer) {
 	t.Helper()
 	for attempt := 0; ; attempt++ {
-		srv := httptest.NewServer(proxy)
-		_, portText, _ := net.SplitHostPort(srv.Listener.Addr().String())
-		port, _ := strconv.Atoi(portText)
+		port := 20000 + rand.IntN(30000)
+		httpListener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+		if err != nil {
+			if attempt < 50 {
+				continue
+			}
+			t.Fatalf("no free HTTP port: %v", err)
+		}
 		listener, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port+10000))
 		if err != nil {
-			srv.Close()
+			httpListener.Close()
 			if attempt < 50 {
 				continue
 			}
 			t.Fatalf("no free gRPC port next to an HTTP port: %v", err)
 		}
+		srv := &httptest.Server{Listener: httpListener, Config: &http.Server{Handler: proxy}}
+		srv.Start()
 		t.Cleanup(srv.Close)
 		server := pb.NewGrpcServer()
 		filer_pb.RegisterSeaweedFilerServer(server, filerServer)

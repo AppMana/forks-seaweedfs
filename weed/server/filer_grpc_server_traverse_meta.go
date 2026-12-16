@@ -81,7 +81,8 @@ func (fs *FilerServer) TraverseBfsMetadata(req *filer_pb.TraverseBfsMetadataRequ
 
 	if traverseSnapshotRequested(ctx) {
 		if scanner, ok := fs.filer.Store.(filer.EntryScanner); ok && dirEntry.IsDirectory() {
-			served, scanErr := traverseFromSnapshot(ctx, scanner, dirEntry, isExcluded, stream.SendHeader, sendEntryUnstamped)
+			reachable := snapshotReachability(dirEntry.FullPath, fs.filer.Store.FindEntry)
+			served, scanErr := traverseFromSnapshot(ctx, scanner, dirEntry, isExcluded, reachable, stream.SendHeader, sendEntryUnstamped)
 			if scanErr != nil {
 				return scanErr
 			}
@@ -140,7 +141,7 @@ func traverseSnapshotRequested(ctx context.Context) bool {
 // its descendants (only "/" has no row and is sent as the synthetic root).
 // It returns served=false, nothing sent, when the store declines before
 // yielding anything; once the first entry is out, any failure is an error.
-func traverseFromSnapshot(ctx context.Context, scanner filer.EntryScanner, dirEntry *filer.Entry, isExcluded func(util.FullPath) bool, sendHeader func(metadata.MD) error, sendEntry func(*filer.Entry) error) (served bool, err error) {
+func traverseFromSnapshot(ctx context.Context, scanner filer.EntryScanner, dirEntry *filer.Entry, isExcluded func(util.FullPath) bool, include func(context.Context, *filer.Entry) (bool, error), sendHeader func(metadata.MD) error, sendEntry func(*filer.Entry) error) (served bool, err error) {
 	started := false
 	start := func() error {
 		if started {
@@ -156,9 +157,18 @@ func traverseFromSnapshot(ctx context.Context, scanner filer.EntryScanner, dirEn
 		return nil
 	}
 
-	scanErr := scanner.ScanEntries(ctx, dirEntry.FullPath, func(_ context.Context, entry *filer.Entry) error {
+	scanErr := scanner.ScanEntries(ctx, dirEntry.FullPath, func(scanCtx context.Context, entry *filer.Entry) error {
 		if isExcluded(entry.FullPath) {
 			return nil
+		}
+		if include != nil {
+			included, includeErr := include(scanCtx, entry)
+			if includeErr != nil {
+				return includeErr
+			}
+			if !included {
+				return nil
+			}
 		}
 		if err := start(); err != nil {
 			return err
@@ -178,6 +188,50 @@ func traverseFromSnapshot(ctx context.Context, scanner filer.EntryScanner, dirEn
 		return true, err
 	}
 	return true, nil
+}
+
+// snapshotReachability excludes raw store rows whose parent directory is not
+// present in the same snapshot. Deleting a directory can leave descendant
+// rows behind, but a namespace walk cannot reach them and must not present
+// their chunks to fsck as live references.
+func snapshotReachability(root util.FullPath, findEntry func(context.Context, util.FullPath) (*filer.Entry, error)) func(context.Context, *filer.Entry) (bool, error) {
+	reachable := map[util.FullPath]bool{root: true}
+	known := map[util.FullPath]bool{root: true}
+
+	var directoryReachable func(context.Context, util.FullPath) (bool, error)
+	directoryReachable = func(ctx context.Context, path util.FullPath) (bool, error) {
+		if known[path] {
+			return reachable[path], nil
+		}
+		entry, err := findEntry(ctx, path)
+		if errors.Is(err, filer_pb.ErrNotFound) || entry == nil && err == nil {
+			known[path] = true
+			return false, nil
+		}
+		if err != nil {
+			return false, fmt.Errorf("check snapshot parent %s: %w", path, err)
+		}
+		if !entry.IsDirectory() {
+			known[path] = true
+			return false, nil
+		}
+		parent, _ := path.DirAndName()
+		parentReachable, err := directoryReachable(ctx, util.FullPath(parent))
+		if err != nil {
+			return false, err
+		}
+		known[path] = true
+		reachable[path] = parentReachable
+		return parentReachable, nil
+	}
+
+	return func(ctx context.Context, entry *filer.Entry) (bool, error) {
+		if entry.FullPath == root {
+			return true, nil
+		}
+		parent, _ := entry.FullPath.DirAndName()
+		return directoryReachable(ctx, util.FullPath(parent))
+	}
 }
 
 func (fs *FilerServer) iterateDirectory(ctx context.Context, dirPath util.FullPath, fn func(entry *filer.Entry) error) (err error) {

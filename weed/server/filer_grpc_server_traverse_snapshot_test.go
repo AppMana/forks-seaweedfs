@@ -93,6 +93,21 @@ func TestTraverseBfsMetadataSnapshotMode(t *testing.T) {
 	}
 }
 
+func TestTraverseBfsMetadataSnapshotSkipsRowsBelowDeletedParent(t *testing.T) {
+	store := newTraverseTestStore()
+	store.entries["/deleted/child"] = newFileEntry("/deleted/child", 2)
+	store.entries["/deleted/sub"] = newDirectoryEntry("/deleted/sub", 1)
+	store.entries["/deleted/sub/grandchild"] = newFileEntry("/deleted/sub/grandchild", 2)
+	server := &FilerServer{filer: newRenameTestFiler(t, store)}
+	stream := &headerTraverseStream{captureTraverseStream: captureTraverseStream{ctx: snapshotRequestCtx()}}
+
+	err := server.TraverseBfsMetadata(&filer_pb.TraverseBfsMetadataRequest{Directory: "/"}, stream)
+	assert.NoError(t, err)
+	assert.NotContains(t, stream.visited, "/deleted/child")
+	assert.NotContains(t, stream.visited, "/deleted/sub")
+	assert.NotContains(t, stream.visited, "/deleted/sub/grandchild")
+}
+
 // Without the request metadata the walk is unchanged: no header, parents first.
 func TestTraverseBfsMetadataDefaultStillWalks(t *testing.T) {
 	store := newTraverseTestStore()
@@ -164,7 +179,7 @@ func noExclusion(util.FullPath) bool { return false }
 func TestTraverseFromSnapshotLateUnsupportedIsAnError(t *testing.T) {
 	rec := &traverseRecorder{}
 	scanner := &fakeScanner{entries: []*filer.Entry{newFileEntry("/ckpt/x", 2)}, err: filer.ErrUnsupportedEntryScan}
-	served, err := traverseFromSnapshot(context.Background(), scanner, newDirectoryEntry("/ckpt", 1), noExclusion, rec.sendHeader, rec.sendEntry)
+	served, err := traverseFromSnapshot(context.Background(), scanner, newDirectoryEntry("/ckpt", 1), noExclusion, nil, rec.sendHeader, rec.sendEntry)
 	assert.Error(t, err)
 	assert.True(t, served)
 }

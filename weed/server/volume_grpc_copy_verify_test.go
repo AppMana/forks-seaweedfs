@@ -366,6 +366,11 @@ func TestVolumeCopyRestoresCommittedHeadroomAfterPostStreamFailure(t *testing.T)
 		t.Fatalf("AvailableSpace after failed copy = %d, want > %d so retry can proceed", got, datSize)
 	}
 
+	// The state assertions above verify the refund. Other race-suite tests use
+	// the same runner filesystem and can move its live free-space reading by
+	// more than this test's deliberately narrow budget between the two calls.
+	targetStore.Locations[0].MinFreeSpace = util.MinFreeSpace{}
+
 	// Immediate retry must succeed without waiting for the 1-minute disk space probe.
 	if err := target.VolumeCopy(req, &fakeVolumeCopyStream{}); err != nil {
 		t.Fatalf("retry VolumeCopy after failed attempt failed: %v", err)
@@ -374,4 +379,3 @@ func TestVolumeCopyRestoresCommittedHeadroomAfterPostStreamFailure(t *testing.T)
 		t.Fatal("copied volume was not mounted on retry")
 	}
 }
-

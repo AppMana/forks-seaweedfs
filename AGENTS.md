@@ -59,7 +59,7 @@ Real FUSE mounts on the host (needs `/dev/fuse` and a setuid `fusermount3`):
 ```sh
 go build -tags 5BytesOffset -o /abs/weed ./weed
 (cd test/fuse_integration && WEED_BINARY=/abs/weed go test -count=1 -v -timeout=20m . \
-  -run '^(TestUnresponsiveBackendAnswersWithinRequestTimeout|TestLargeSequentialWriteClosesWithinWriteBufferDrainTime|TestWriteBufferCap|TestCrossMountCloseToOpenVisibility|TestCloseSucceedsWhenAnAssignedVolumeServerStalls|TestSlowButProgressingUploadsClose)$')
+  -run '^(TestUnresponsiveBackendAnswersWithinRequestTimeout|TestLargeSequentialWriteClosesWithinWriteBufferDrainTime|TestWriteBufferCap|TestCrossMountCloseToOpenVisibility|TestCrossMountReplacedStagingFile|TestCloseSucceedsWhenAnAssignedVolumeServerStalls|TestSlowButProgressingUploadsClose)$')
 ```
 
 Process level volume server tests take `WEED_BINARY` (candidate),

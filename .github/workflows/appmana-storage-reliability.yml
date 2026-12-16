@@ -21,9 +21,9 @@ on:
         default: false
   push:
     branches: [master, main, 'merge/**']
-    paths: ['weed/**', 'docker/Dockerfile.local', 'docker/entrypoint.sh', 'docker/filer.toml', 'test/volume_server/**', 'test/storage_lab/**', 'test/s3/copying/**', 'test/winfsp/**', 'test/winfsp-conformance/**', 'hack/appmana/**', 'go.mod', 'go.sum', '.github/workflows/appmana-storage-reliability.yml']
+    paths: ['weed/**', 'docker/Dockerfile.local', 'docker/entrypoint.sh', 'docker/filer.toml', 'test/fuse_integration/**', 'test/volume_server/**', 'test/storage_lab/**', 'test/s3/copying/**', 'test/winfsp/**', 'test/winfsp-conformance/**', 'hack/appmana/**', 'go.mod', 'go.sum', '.github/workflows/appmana-storage-reliability.yml']
   pull_request:
-    paths: ['weed/**', 'docker/Dockerfile.local', 'docker/entrypoint.sh', 'docker/filer.toml', 'test/volume_server/**', 'test/storage_lab/**', 'test/s3/copying/**', 'test/winfsp/**', 'test/winfsp-conformance/**', 'hack/appmana/**', 'go.mod', 'go.sum', '.github/workflows/appmana-storage-reliability.yml']
+    paths: ['weed/**', 'docker/Dockerfile.local', 'docker/entrypoint.sh', 'docker/filer.toml', 'test/fuse_integration/**', 'test/volume_server/**', 'test/storage_lab/**', 'test/s3/copying/**', 'test/winfsp/**', 'test/winfsp-conformance/**', 'hack/appmana/**', 'go.mod', 'go.sum', '.github/workflows/appmana-storage-reliability.yml']
 
 permissions:
   contents: read
@@ -148,7 +148,7 @@ jobs:
           WEED_BINARY: ${{ runner.temp }}/weed-candidate
         run: >-
           cd test/fuse_integration && go test -count=1 -v -timeout=20m .
-          -run '^(TestUnresponsiveBackendAnswersWithinRequestTimeout|TestLargeSequentialWriteClosesWithinWriteBufferDrainTime|TestWriteBufferCap|TestCrossMountCloseToOpenVisibility|TestCloseSucceedsWhenAnAssignedVolumeServerStalls|TestSlowButProgressingUploadsClose)$'
+          -run '^(TestUnresponsiveBackendAnswersWithinRequestTimeout|TestLargeSequentialWriteClosesWithinWriteBufferDrainTime|TestWriteBufferCap|TestCrossMountCloseToOpenVisibility|TestCrossMountReplacedStagingFile|TestCloseSucceedsWhenAnAssignedVolumeServerStalls|TestSlowButProgressingUploadsClose)$'
       - name: Maintenance CLI preservation, scoped fsck, scheduler and absent-only repair
         env:
           WEED_BINARY: ${{ runner.temp }}/weed-candidate

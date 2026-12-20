@@ -13,6 +13,32 @@ import (
 	"go.opentelemetry.io/otel/trace"
 )
 
+func TestStorageSampling(t *testing.T) {
+	original := otel.GetTracerProvider()
+	defer func() { enabled = false; otel.SetTracerProvider(original) }()
+	enabled = true
+	for _, tc := range []struct {
+		ratio        float64
+		status, want int
+		parent       string
+	}{
+		{0, 200, 0, ""}, {1, 200, 1, ""}, {0, 503, 1, ""},
+		{1, 200, 0, "00-11111111111111111111111111111111-2222222222222222-00"},
+		{0, 200, 1, "00-11111111111111111111111111111111-2222222222222222-01"},
+	} {
+		rec := tracetest.NewSpanRecorder()
+		p := sdktrace.NewTracerProvider(sdktrace.WithSpanProcessor(rec), sdktrace.WithSampler(sdktrace.ParentBased(storageRoots{sdktrace.TraceIDRatioBased(tc.ratio)})))
+		otel.SetTracerProvider(p)
+		req := httptest.NewRequest("GET", "/private", nil)
+		req.Header.Set("traceparent", tc.parent)
+		Handler("test", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(tc.status) })).ServeHTTP(httptest.NewRecorder(), req)
+		if len(rec.Ended()) != tc.want {
+			t.Fatalf("%+v got %d spans", tc, len(rec.Ended()))
+		}
+		_ = p.Shutdown(context.Background())
+	}
+}
+
 func TestReplicaUsesIncomingTrace(t *testing.T) {
 	original := otel.GetTracerProvider()
 	recorder := tracetest.NewSpanRecorder()

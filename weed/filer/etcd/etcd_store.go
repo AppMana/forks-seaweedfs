@@ -7,7 +7,10 @@ import (
 	"strings"
 	"time"
 
+	"github.com/seaweedfs/seaweedfs/weed/util/storagetrace"
 	"go.etcd.io/etcd/client/pkg/v3/transport"
+	"go.opentelemetry.io/contrib/instrumentation/google.golang.org/grpc/otelgrpc"
+	"google.golang.org/grpc"
 
 	clientv3 "go.etcd.io/etcd/client/v3"
 
@@ -107,6 +110,9 @@ func (store *EtcdStore) initialize(servers, username, password string, timeout t
 	if store.keepaliveTimeout > 0 {
 		config.DialKeepAliveTime = keepaliveTime
 		config.DialKeepAliveTimeout = store.keepaliveTimeout
+	}
+	if storagetrace.Enabled() {
+		config.DialOptions = append(config.DialOptions, grpc.WithStatsHandler(otelgrpc.NewClientHandler()))
 	}
 	client, err := clientv3.New(config)
 	if err != nil {

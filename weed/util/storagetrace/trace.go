@@ -5,10 +5,13 @@ import (
 	"context"
 	"net/http"
 	"os"
+	"strconv"
 	"time"
 
+	"github.com/felixge/httpsnoop"
 	"go.opentelemetry.io/otel"
 	"go.opentelemetry.io/otel/attribute"
+	"go.opentelemetry.io/otel/codes"
 	"go.opentelemetry.io/otel/exporters/otlp/otlptrace/otlptracegrpc"
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/sdk/resource"
@@ -18,6 +21,20 @@ import (
 
 var carrier propagation.TraceContext
 var enabled bool
+
+type storageRoots struct{ sdktrace.Sampler }
+
+func (s storageRoots) ShouldSample(p sdktrace.SamplingParameters) sdktrace.SamplingResult {
+	if p.Kind != trace.SpanKindServer {
+		return sdktrace.SamplingResult{Decision: sdktrace.Drop}
+	}
+	for _, a := range p.Attributes {
+		if a.Key == "seaweedfs.outcome_only" && a.Value.AsBool() {
+			return sdktrace.SamplingResult{Decision: sdktrace.RecordAndSample}
+		}
+	}
+	return s.Sampler.ShouldSample(p)
+}
 
 // Init runs before any servers or clients are constructed. With no configured
 // collector, SeaweedFS retains its usual transports and request paths.
@@ -29,7 +46,13 @@ func Init() (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	provider := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp), sdktrace.WithResource(resource.Default()), sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.NeverSample())))
+	ratio := 0.01
+	if value := os.Getenv("SEAWEEDFS_TRACE_RATIO"); value != "" {
+		if v, err := strconv.ParseFloat(value, 64); err == nil && v >= 0 && v <= 1 {
+			ratio = v
+		}
+	}
+	provider := sdktrace.NewTracerProvider(sdktrace.WithBatcher(exp), sdktrace.WithResource(resource.Default()), sdktrace.WithSampler(sdktrace.ParentBased(storageRoots{sdktrace.TraceIDRatioBased(ratio)})))
 	otel.SetTracerProvider(provider)
 	otel.SetTextMapPropagator(carrier)
 	enabled = true
@@ -48,13 +71,29 @@ func Handler(name string, next http.Handler) http.Handler {
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		ctx := carrier.Extract(r.Context(), propagation.HeaderCarrier(r.Header))
-		if !trace.SpanContextFromContext(ctx).IsSampled() {
+		if r.URL.Path == "/healthz" || r.URL.Path == "/metrics" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		ctx, span := otel.Tracer("seaweedfs.storage").Start(ctx, name, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(attribute.String("http.request.method", r.Method)))
-		defer span.End()
-		next.ServeHTTP(w, r.WithContext(ctx))
+		start := time.Now()
+		tracer := otel.Tracer("seaweedfs.storage")
+		method := attribute.String("http.request.method", r.Method)
+		child, span := tracer.Start(ctx, name, trace.WithSpanKind(trace.SpanKindServer), trace.WithAttributes(method))
+		defer func() { span.End() }()
+		m := httpsnoop.CaptureMetrics(next, w, r.WithContext(child))
+		// Head sampling cannot recover downstream spans after a slow or failed
+		// response. Record a separate duration span linked to the original ID.
+		if !span.IsRecording() && (m.Code >= 500 || m.Duration >= time.Second) {
+			previous := span.SpanContext()
+			span.End()
+			_, span = tracer.Start(ctx, name, trace.WithNewRoot(), trace.WithTimestamp(start),
+				trace.WithSpanKind(trace.SpanKindServer), trace.WithLinks(trace.Link{SpanContext: previous}),
+				trace.WithAttributes(method, attribute.Bool("seaweedfs.outcome_only", true)))
+		}
+		span.SetAttributes(attribute.Int("http.response.status_code", m.Code))
+		if m.Code >= 500 {
+			span.SetStatus(codes.Error, http.StatusText(m.Code))
+		}
 	})
 }
 

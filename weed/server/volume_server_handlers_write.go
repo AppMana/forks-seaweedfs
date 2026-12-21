@@ -191,6 +191,9 @@ func (vs *VolumeServer) DeleteHandler(w http.ResponseWriter, r *http.Request) {
 
 	isReplicate := r.FormValue("type") == "replicate"
 	v := vs.store.GetVolume(volumeId)
+	if v != nil && isReplicate && r.FormValue(operation.ReplicateSourceParam) == operation.ReplicateSourceClient {
+		v.AbandonWrite(n.Id, cookie)
+	}
 	replicated := v != nil && v.ReplicaPlacement.GetCopyCount() > 1
 	_, ok := vs.store.ReadVolumeNeedle(volumeId, n, deleteReadOption(), nil)
 	if ok != nil && v != nil && (isReplicate || replicated) {

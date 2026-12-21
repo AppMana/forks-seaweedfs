@@ -49,14 +49,51 @@ func (b *heldSyncBackend) Sync() error {
 	return b.BackendStorageFile.Sync()
 }
 
-// startHeldWrite starts a durable write of needle 1 on a fresh volume and
-// returns once it is parked in its .dat fsync, appended but not indexed.
-func startHeldWrite(t *testing.T) (store *storage.Store, fid string, release func(), written <-chan error) {
-	store = storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
+func TestCleanupBeforeReplicaReachesVolume(t *testing.T) {
+	for _, tc := range []struct {
+		query   string
+		cookie  types.Cookie
+		blocked bool
+	}{
+		{"?type=replicate&src=client", 0x1234, true},
+		{"?type=replicate&src=client", 0x5678, false},
+		{"?type=replicate", 0x1234, false},
+		{"", 0x1234, false},
+	} {
+		t.Run(tc.query, func(t *testing.T) {
+			store := newPendingWriteStore(t)
+			vs := &VolumeServer{store: store, guard: security.NewGuard(nil, "", 0, "", 0, "", "")}
+			n := &needle.Needle{Id: 1, Cookie: 0x1234, Data: []byte("delayed replica")}
+			n.Checksum = needle.NewCRC(n.Data)
+			resp := httptest.NewRecorder()
+			vs.DeleteHandler(resp, httptest.NewRequest(http.MethodDelete, "/"+needle.NewFileIdFromNeedle(1, n).String()+tc.query, nil))
+			require.Equal(t, http.StatusNotFound, resp.Code)
+			n.Cookie = tc.cookie
+			_, err := store.WriteVolumeNeedle(1, n, true, false)
+			if tc.blocked {
+				require.ErrorIs(t, err, storage.ErrorDeleted)
+				_, err = store.ReadVolumeNeedle(1, &needle.Needle{Id: 1}, nil, nil)
+				require.ErrorIs(t, err, storage.ErrorNotFound)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func newPendingWriteStore(t *testing.T) *storage.Store {
+	store := storage.NewStore(nil, "localhost", 8080, 18080, "http://localhost:8080", "store-id",
 		[]string{t.TempDir()}, []int32{10}, []util.MinFreeSpace{{}}, "", storage.NeedleMapInMemory,
 		[]types.DiskType{types.HardDriveType}, nil, 0, stats.DefaultDiskIOProbeConfig())
 	t.Cleanup(store.Close)
 	require.NoError(t, store.AddVolume(1, "", storage.NeedleMapInMemory, "000", "", 0, needle.Version3, 0, types.HardDriveType, 0))
+	return store
+}
+
+// startHeldWrite starts a durable write of needle 1 on a fresh volume and
+// returns once it is parked in its .dat fsync, appended but not indexed.
+func startHeldWrite(t *testing.T) (store *storage.Store, fid string, release func(), written <-chan error) {
+	store = newPendingWriteStore(t)
 	v := store.GetVolume(1)
 	held := &heldSyncBackend{BackendStorageFile: v.DataBackend, entered: make(chan struct{}), release: make(chan struct{})}
 	v.DataBackend = held

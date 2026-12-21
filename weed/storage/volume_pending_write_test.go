@@ -13,6 +13,20 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestAbandonedAssignmentExpires(t *testing.T) {
+	v := &Volume{}
+	n := newRandomNeedle(1)
+	v.AbandonWrite(n.Id, n.Cookie)
+	w := v.trackPendingWrite(n)
+	require.True(t, w.cancelled)
+	v.untrackPendingWrite(w)
+	v.pendingWrites.abandoned.Add(abandonedKey{n.Id, n.Cookie}, time.Now().Add(-time.Second))
+	w = v.trackPendingWrite(n)
+	require.False(t, w.cancelled)
+	v.untrackPendingWrite(w)
+	require.Zero(t, v.pendingWrites.abandoned.Len())
+}
+
 func waitForPendingWrites(t *testing.T, v *Volume, id NeedleId, count int) {
 	t.Helper()
 	deadline := time.Now().Add(10 * time.Second)
